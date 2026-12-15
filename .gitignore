@@ -1,0 +1,16 @@
+.DS_Store
+.venv/
+__pycache__/
+*.pyc
+/boundaries/
+# reference/ holds the Canadian Market reference and the synthetic example
+# crosswalk (see reference/MANIFEST.md); it stays tracked.
+!/reference/
+!/reference/**
+*_geo_enriched.csv
+*_geo_enriched.json
+# sample-inputs/ (synthetic demo CSVs) and tests_fixtures/ (regression fixtures)
+# stay tracked.
+!/sample-inputs/*.csv
+!/tests_fixtures/*.csv
+.pytest_cache/

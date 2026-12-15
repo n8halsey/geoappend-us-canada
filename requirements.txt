@@ -1,0 +1,12 @@
+# geoappend runtime requirements.
+# geopandas is required for the full fidelity backend: US zip and city, and
+# every Canada column below the province. Without it geo_enricher.py falls back
+# to pure Python (country, state, county, Market for the US; country and
+# province only for Canada, with a warning).
+geopandas>=1.0
+shapely>=2.0
+pyogrio>=0.7
+pandas>=2.0
+pyproj>=3.6
+# tests
+pytest>=7

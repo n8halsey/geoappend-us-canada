@@ -1,0 +1,9 @@
+id,name,latitude,longitude,city
+s01,Zed interior,5.0,-5.0,Somewhere
+s02,Yon interior,5.0,5.0,
+s03,Zed city,3.0,-7.0,
+s04,Yon city,3.0,3.0,
+s05,Shared edge,5.0,0.0,
+s06,Far away,50.0,50.0,
+s07,Negative far away,-40.0,-120.0,
+s08,Missing coordinates,,,

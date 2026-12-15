@@ -1,0 +1,10 @@
+Venue ID,Venue Name,Latitude,Longitude,Venue Type,Screen Direction
+SCR-SD-001,Gaslamp Bulletin,32.7110,-117.1605,Bulletin,N
+SCR-SD-002,Harbor Digital,32.7270,-117.1700,Digital Bulletin,W
+SCR-SD-003,Mission Valley Liveboard,32.7680,-117.1570,Liveboards,
+SCR-PHX-001,Downtown Phoenix Bulletin,33.4484,-112.0740,Bulletin,E
+SCR-PHX-002,Tempe Digital,33.4255,-111.9400,Digital Bulletin,S
+SCR-LV-001,Strip Liveboard,36.1147,-115.1728,Liveboards,N
+SCR-LV-002,Fremont Bulletin,36.1699,-115.1398,Bulletin,
+SCR-SF-001,Market St Digital,37.7749,-122.4194,Digital Bulletin,NE
+SCR-LA-001,Sunset Bulletin,34.0900,-118.3617,Bulletin,W

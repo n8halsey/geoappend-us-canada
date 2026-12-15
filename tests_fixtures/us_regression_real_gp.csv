@@ -1,0 +1,19 @@
+id,name,latitude,longitude,state,country,state_fips,market_code,market_name,county_fips,county_name,zip,city,_geo_source
+r01,Renaissance Center Detroit MI,42.3293,-83.0398,MI,US,26,,,26163,Wayne,48243,Detroit,pip
+r02,Willis Tower Chicago IL,41.8789,-87.6359,IL,US,17,,,17031,Cook,60606,Chicago,pip
+r03,Downtown Niagara Falls NY,43.0950,-79.0550,NY,US,36,,,36063,Niagara,14301,Niagara Falls,pip
+r04,Point Roberts WA,48.9850,-123.0650,WA,US,53,,,53073,Whatcom,98281,Point Roberts,pip
+r05,Northwest Angle MN,49.3450,-95.0600,MN,US,27,,,27077,Lake of the Woods,56711,Angle Inlet,pip
+r06,Derby Line VT,45.0050,-72.0990,VT,US,50,,,50019,Orleans,05830,Derby Line,pip
+r07,Downtown Sault Ste. Marie MI,46.4953,-84.3453,MI,US,26,,,26033,Chippewa,49783,Sault Ste. Marie,pip
+r08,Times Square New York NY,40.7580,-73.9855,NY,US,36,,,36061,New York,10036,New York,pip
+r09,Downtown Los Angeles CA,34.0522,-118.2437,CA,US,06,,,06037,Los Angeles,90012,Los Angeles,pip
+r10,Downtown Hartford CT,41.7658,-72.6734,CT,US,09,,,09110,Capitol,06103,Hartford,pip
+r11,Downtown New Haven CT,41.3083,-72.9279,CT,US,09,,,09170,South Central Connecticut,06511,New Haven,pip
+r12,Downtown Anchorage AK,61.2181,-149.9003,AK,US,02,,,02020,Anchorage,99501,Anchorage,pip
+r13,Downtown Honolulu HI,21.3069,-157.8583,HI,US,15,,,15003,Honolulu,96813,Urban Honolulu,pip
+r14,Old San Juan PR,18.4655,-66.1057,PR,US,72,,,72127,San Juan,00901,San Juan,pip
+r15,Downtown Blaine WA,48.9937,-122.7471,WA,US,53,,,53073,Whatcom,98230,Blaine,pip
+r16,Downtown Buffalo NY,42.8864,-78.8784,NY,US,36,,,36029,Erie,14202,Buffalo,pip
+r17,Lake Erie open water,42.2000,-81.2000,,OUTSIDE_US,,,,,,,,pip
+r18,Missing coordinates,,,,,,,,,,,,

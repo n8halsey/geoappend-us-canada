@@ -1,0 +1,9 @@
+id,name,latitude,longitude,city,country,state,state_fips,market_code,market_name,county_fips,county_name,zip,_geo_source
+s01,Zed interior,5.0,-5.0,,US,ZZ,90,500,Zed Metro,90001,"Zed County, ZZ",,pip
+s02,Yon interior,5.0,5.0,,US,YY,91,501,Yon Metro,91001,"Yon County, YY",,pip
+s03,Zed city,3.0,-7.0,,US,ZZ,90,500,Zed Metro,90001,"Zed County, ZZ",,pip
+s04,Yon city,3.0,3.0,,US,YY,91,501,Yon Metro,91001,"Yon County, YY",,pip
+s05,Shared edge,5.0,0.0,,US,YY,91,501,Yon Metro,91001,"Yon County, YY",,pip
+s06,Far away,50.0,50.0,,OUTSIDE_US,,,,,,,,pip
+s07,Negative far away,-40.0,-120.0,,OUTSIDE_US,,,,,,,,pip
+s08,Missing coordinates,,,,,,,,,,,,
