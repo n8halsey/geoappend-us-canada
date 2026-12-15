@@ -104,7 +104,7 @@ def _provinces_from_cds(cd):
 
 def _fallback_provinces(prov, pre_simplify_m: float = 1000.0):
     """One simplified polygon per PRUID for ca_provinces.geojson: simplified
-    in the native metre CRS first, then dissolved, so the dissolve is cheap."""
+    in the native meter CRS first, then dissolved, so the dissolve is cheap."""
     g = prov[["PRUID", "geometry"]].copy()
     # preserve_topology=False: the topology preserving simplifier takes many
     # minutes on full resolution coastlines; buffer(0) repairs the result.
@@ -186,7 +186,7 @@ def main(argv=None) -> int:
     ap.add_argument("--output-dir", required=True,
                     help="local directory the built layers are written to")
     ap.add_argument("--simplify-m", type=float, default=0.0,
-                    help="optional simplify tolerance in metres for the five "
+                    help="optional simplify tolerance in meters for the five "
                          "layers (default 0, full resolution)")
     ap.add_argument("--tolerance", type=float, default=0.01,
                     help="initial simplify tolerance in degrees for "

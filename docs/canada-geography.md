@@ -39,7 +39,7 @@ avoids a slow full resolution dissolve of the whole coastline. It also writes
 `ca_provinces.geojson` (properties `code`, `uid`, `name`), one simplified
 polygon per province, simplified until it is under the same 3 MB cap as the US
 GeoJSONs (1.26 MB from the 2021 files), for the pure-Python fallback. The
-optional `--simplify-m` simplifies the five layers in metres; the default is
+optional `--simplify-m` simplifies the five layers in meters; the default is
 full resolution.
 
 ## Assignment order
@@ -52,7 +52,7 @@ full resolution.
    unique id, the same documented rule the US layers use.
 3. Anything else is OUTSIDE_US.
 
-Consequences, all intentional: where the two countries' separately generalised
+Consequences, all intentional: where the two countries' separately generalized
 lines overlap, the point is US; in a gap between them, or in open water, it is
 OUTSIDE_US; US exclaves surrounded by Canada (Point Roberts WA, the Northwest
 Angle MN) are US.

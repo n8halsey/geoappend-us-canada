@@ -6,7 +6,7 @@ stood before Canada support, by running
     python test_us_regression.py --generate
 
 on that unmodified code. Their whole purpose is to pin the pre-Canada
-behaviour, so they are not regenerated to follow later changes. The only edits
+behavior, so they are not regenerated to follow later changes. The only edits
 made since are the Market column rename (market_code, market_name) and, in the
 real boundary files, blanking those two columns, because the US Market
 crosswalk is supplied by the user and none ships with this repository.
@@ -24,9 +24,10 @@ any row.
 * Real: US Census shapefiles at the configured boundary location
   (boundary_store.default_base(): base_uri in geoappend.ini unless
   GEOAPPEND_BOUNDARIES_URI overrides it), geopandas backend, with no Market
-  crosswalk supplied (the golden Market columns are blank). Skipped with a
-  stated reason when the location cannot be reached, the shapefiles are
-  absent, or the location holds its own county_market_crosswalk.csv.
+  crosswalk supplied (the golden Market columns are blank). Fails with the
+  reason when the location cannot be reached or the shapefiles are absent,
+  skips when no boundary location is configured (real_data.py) or the
+  location holds its own county_market_crosswalk.csv.
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ import unittest
 import boundary_store as store
 import geo_enricher
 import geolib
+import real_data
 import test_geo_enricher as tge
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -50,25 +52,16 @@ REAL_POINTS = os.path.join(FIX, "us_regression_real_points.csv")
 BASE_FIELDS = list(geo_enricher.GEO_FIELDS)
 
 
-REAL_SKIP: str | None = None
-
-
-def _real_dir() -> str | None:
-    """The configured boundary location when it holds the cb_2024 county
-    shapefile and no crosswalk of its own, else None (with the reason in
-    REAL_SKIP)."""
-    global REAL_SKIP
-    base, REAL_SKIP = store.configured()
-    if base is None:
-        return None
-    REAL_SKIP = store.check(store.join(
-        base, "cb_2024_us_county_500k", "cb_2024_us_county_500k.shp"))
-    if REAL_SKIP:
-        return None
+def _real_dir() -> str:
+    """The configured boundary location, which must hold the cb_2024 county
+    shapefile (real_data.require fails the test with the reason otherwise,
+    and skips it when no location is configured). Skips when the location
+    holds its own crosswalk, since the golden files pin blank Market
+    columns."""
+    base = real_data.require(real_data.US_COUNTY_SHP, geopandas=True)
+    store.use_layer_cache(True)
     if store.isfile(store.join(base, geolib.CROSSWALK_FILE)):
-        # the golden files pin blank Market columns
-        REAL_SKIP = f"{base} holds its own {geolib.CROSSWALK_FILE}"
-        return None
+        raise unittest.SkipTest(f"{base} holds its own {geolib.CROSSWALK_FILE}")
     return base
 
 
@@ -124,7 +117,7 @@ def _cases():
     return cases
 
 
-def _boundaries_for(kind: str, pure: bool, work: str) -> str | None:
+def _boundaries_for(kind: str, pure: bool, work: str) -> str:
     if kind == "real":
         return _real_dir()
     d = os.path.join(work, "bnd")
@@ -141,8 +134,6 @@ class USRegressionTest(unittest.TestCase):
             self.skipTest("geopandas/shapely not importable in this interpreter")
         with tempfile.TemporaryDirectory() as work:
             bdir = _boundaries_for(kind, pure, work)
-            if bdir is None:
-                self.skipTest(f"real US boundaries unavailable: {REAL_SKIP}")
             got, ca_values = _run(points, bdir, fmt, pure, work)
         with open(os.path.join(FIX, golden), "rb") as f:
             want = f.read()
@@ -168,9 +159,10 @@ def generate() -> int:
             print(f"skip {golden}: no geopandas")
             continue
         with tempfile.TemporaryDirectory() as work:
-            bdir = _boundaries_for(kind, pure, work)
-            if bdir is None:
-                print(f"skip {golden}: no real boundaries")
+            try:
+                bdir = _boundaries_for(kind, pure, work)
+            except (real_data.RealDataUnavailable, unittest.SkipTest) as e:
+                print(f"skip {golden}: {e}")
                 continue
             got, _ = _run(points, bdir, fmt, pure, work)
         with open(os.path.join(FIX, golden), "wb") as f:

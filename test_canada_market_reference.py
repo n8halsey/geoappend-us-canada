@@ -13,8 +13,10 @@ province (the one holding the larger land area).
 Always run: the file exists, matches its SHA-256 and size in MANIFEST.md, has
 the documented header, unique codes, no part suffix in any name, and a
 provinces list that is well formed with the primary province in it.
-Run when the Statistics Canada source files can be reached, locally or at an
-s3:// URI read in place through boundary_store (needs geopandas): 156 parts collapse
+Against the Statistics Canada source files, locally or at an s3:// URI read
+in place through boundary_store (needs geopandas; fails with the reason when a
+configured source cannot be read, skips when no source is configured, see
+real_data.py): 156 parts collapse
 to the expected row count, every Market lists exactly the provinces its parts
 fall in, CMAUIDs 330, 502, 505 and 840 each list both provinces, and the
 primary province is the one with the larger land area.
@@ -29,12 +31,7 @@ import re
 import unittest
 
 import boundary_store as store
-
-try:  # geopandas is only needed to read the CMA layer's attribute table
-    import geopandas  # noqa: F401
-    HAS_GP = True
-except Exception:  # pragma: no cover - environment without geopandas
-    HAS_GP = False
+import real_data
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REF = os.path.join(HERE, "reference", "canada_market_reference.csv")
@@ -46,17 +43,6 @@ MANIFEST = os.path.join(HERE, "reference", "MANIFEST.md")
 # "Alpha Code"), each directly under it or one directory level down.
 CMA_NAME = "lcma000b21a_e.shp"
 TRANSLATION_NAME = "canada-province-territory-standard-code-translation-table.csv"
-
-
-def _source_dir() -> tuple[str | None, str | None]:
-    """(source directory, None), or (None, reason) when none is configured."""
-    env = os.environ.get("GEOAPPEND_CANADA_SOURCE_DIR")
-    if env:
-        return env, None
-    base, reason = store.configured()
-    if base is None:
-        return None, reason
-    return store.join(base, "statcan_source"), None
 
 
 def _find(src: str, name: str) -> str | None:
@@ -122,32 +108,23 @@ class CanadaMarketReferenceFileTests(unittest.TestCase):
             self.assertEqual(provs[1:], sorted(provs[1:]), "other provinces follow in alphabetical order")
 
 
-def _layer_files() -> tuple[str | None, str | None, str | None]:
-    """(CMA shapefile, translation table, None), or (None, None, reason)."""
-    if not HAS_GP:
-        return None, None, "geopandas not importable in this interpreter"
-    src, reason = _source_dir()
-    if src is None:
-        return None, None, reason
-    try:
-        cma, table = _find(src, CMA_NAME), _find(src, TRANSLATION_NAME)
-    except Exception as err:  # credentials, network, access, boto3 missing
-        return None, None, f"{src} is not reachable ({type(err).__name__}: {err})"
-    if cma is None or table is None:
-        return None, None, (f"{CMA_NAME} or {TRANSLATION_NAME} not under {src} "
-                            f"(set GEOAPPEND_CANADA_SOURCE_DIR)")
-    return cma, table, None
+class CanadaMarketReferenceAgainstLayerTests(real_data.RealDataTestCase):
+    REQUIRES_GEOPANDAS = True
 
-
-CMA_SHP, TRANSLATION, LAYER_SKIP = _layer_files()
-
-
-@unittest.skipIf(LAYER_SKIP, f"Statistics Canada source not available: {LAYER_SKIP}")
-class CanadaMarketReferenceAgainstLayerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.parts = store.read_file(CMA_SHP, ignore_geometry=True)
-        with store.open_text(TRANSLATION, newline="", encoding="utf-8-sig") as f:
+        super().setUpClass()
+        src = real_data.canada_source()
+        try:
+            cma, table = _find(src, CMA_NAME), _find(src, TRANSLATION_NAME)
+        except Exception as err:  # credentials, network, access, boto3 missing
+            raise real_data.RealDataUnavailable(
+                f"{src} is not reachable ({type(err).__name__}: {err})") from err
+        if cma is None or table is None:
+            raise real_data.RealDataUnavailable(
+                f"{CMA_NAME} or {TRANSLATION_NAME} not under {src}")
+        cls.parts = store.read_file(cma, ignore_geometry=True)
+        with store.open_text(table, newline="", encoding="utf-8-sig") as f:
             cls.sgc = {r["SGC Code"]: r["Alpha Code"] for r in csv.DictReader(f)}
         cls.ref = {r["cmaCode"]: r for r in _read_ref()}
 

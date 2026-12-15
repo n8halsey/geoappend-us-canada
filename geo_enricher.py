@@ -287,6 +287,11 @@ def _assign_canada_geopandas(out: dict, lonlat: dict, boundaries_dir: str) -> No
     from shapely.geometry import Point
 
     idxs = sorted(i for i, g in out.items() if g.get("country") == "OUTSIDE_US")
+    # Only a point inside the extent of a Canada layer can match a Canada
+    # feature, so the layers are not read at all when no point is (an ocean
+    # point, a point in Mexico), and the rest never widen the bounding box.
+    near = geolib.could_be_in_canada(boundaries_dir, [lonlat[i] for i in idxs])
+    idxs = [i for i, keep in zip(idxs, near) if keep]
     if not idxs:
         return
     layers = geolib.load_canada_layers(boundaries_dir, [lonlat[i] for i in idxs])

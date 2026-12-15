@@ -243,8 +243,8 @@ def resolve_market(county_code: str | None, lon: float, lat: float,
 
 def load_boundaries(boundaries_dir: str, include_places: bool = True) -> dict:
     """Load the Census cartographic boundary shapefiles from the boundary
-    location (an S3 layer is streamed and kept for the process, see
-    boundary_store)."""
+    location (streamed from S3; kept for the process only when the process
+    layer cache is on, see boundary_store)."""
     def shp(sub):
         return store.join(boundaries_dir, sub, sub + ".shp")
 
@@ -544,39 +544,144 @@ def ca_cma_display_name(name: str | None) -> str | None:
     return name
 
 
+def _norm_attr(v):
+    """An attribute value as load_canada_layers returns it: stripped text, or
+    None for a null or NaN."""
+    return None if v is None or v != v else str(v).strip()
+
+
+PROVINCE_LAYER = "lpr_000b21a_e"
+CD_LAYER = "lcd_000b21a_e"
+
+
+def _province_names_if_cd_geometry(boundaries_dir: str) -> dict | None:
+    """{PRUID: (PRENAME, PRFNAME)} when the province layer is the census
+    division geometry under another attribute table, so one read of the
+    census division layer can serve both; else None.
+
+    build_canada_boundaries.py writes the province layer as the census
+    divisions, each carrying its PRUID, when the source has no province file
+    (_provinces_from_cds), so the two layers' .shp, .shx and .prj are the
+    same bytes. Sharing the read is used only when every condition that
+    makes the result identical to a separate read holds: those three files
+    are the same objects, both attribute tables list the same feature ids
+    with the same PRUID on every feature, and each PRUID has exactly one pair
+    of names in the province table. Then a province row built from a census
+    division row (its geometry and PRUID, the names looked up by PRUID)
+    equals the province layer's row for the same feature, and a bounding box
+    read of identical geometry returns the same features in the same order."""
+    pr = canada_layer_path(boundaries_dir, PROVINCE_LAYER)
+    cd = canada_layer_path(boundaries_dir, CD_LAYER)
+    for ext in (".shp", ".shx", ".prj"):
+        if not store.same_object(pr[:-4] + ext, cd[:-4] + ext):
+            return None
+    pr_attr = store.read_file(pr, ignore_geometry=True, fid_as_index=True)
+    cd_attr = store.read_file(cd, ignore_geometry=True, fid_as_index=True)
+    if "PRUID" not in pr_attr.columns or "PRUID" not in cd_attr.columns:
+        return None
+    if list(pr_attr.index) != list(cd_attr.index):
+        return None
+    pr_uid = [_norm_attr(v) for v in pr_attr["PRUID"]]
+    if pr_uid != [_norm_attr(v) for v in cd_attr["PRUID"]]:
+        return None
+    names: dict = {}
+    for uid, en, fr in zip(pr_uid,
+                           pr_attr.get("PRENAME", [None] * len(pr_attr)),
+                           pr_attr.get("PRFNAME", [None] * len(pr_attr))):
+        pair = (_norm_attr(en), _norm_attr(fr))
+        if names.setdefault(uid, pair) != pair:
+            return None
+    return names
+
+
+def canada_layer_bounds(boundaries_dir: str) -> list[tuple]:
+    """[(crs, (minx, miny, maxx, maxy)), ...], the extent of each of the five
+    Canada layers in its own CRS, from the layer headers only."""
+    out = []
+    for name in CA_LAYERS:
+        info = store.layer_info(canada_layer_path(boundaries_dir, name))
+        out.append((info["crs"], tuple(info["total_bounds"])))
+    return out
+
+
+def could_be_in_canada(boundaries_dir: str, points_lonlat) -> list[bool]:
+    """For each (lon, lat), whether it lies within the extent (padded by one
+    unit of the layer CRS) of at least one of the five Canada layers. A point
+    outside every extent cannot intersect any Canada feature, so leaving it
+    out changes no result. Reads only the layer headers. When the extents
+    cannot be read every point is kept (the full read then decides)."""
+    pts = list(points_lonlat)
+    if not pts:
+        return []
+    try:
+        import geopandas as gpd
+        import numpy as np
+        from shapely.geometry import Point
+
+        series = gpd.GeoSeries([Point(x, y) for x, y in pts], crs="EPSG:4326")
+        keep = np.zeros(len(pts), dtype=bool)
+        for crs, (minx, miny, maxx, maxy) in canada_layer_bounds(boundaries_dir):
+            p = series.to_crs(crs) if crs is not None else series
+            x, y = p.x.to_numpy(), p.y.to_numpy()
+            keep |= ((x >= minx - 1) & (x <= maxx + 1)
+                     & (y >= miny - 1) & (y <= maxy + 1))
+        return [bool(k) for k in keep]
+    except Exception:
+        return [True] * len(pts)
+
+
 def load_canada_layers(boundaries_dir: str, points_lonlat=None) -> dict:
     """{layer name: GeoDataFrame of its CA_LAYERS fields} for the five Canada
     layers (geopandas). points_lonlat ([(lon, lat), ...]) restricts reading to
     features whose envelope meets the bounding box of those points, taken in
     the layer's own CRS, which only drops features none of the points can
-    intersect (on S3 the filter is applied to the layer kept in memory, see
-    boundary_store.read_file)."""
+    intersect (a bounding box read handed to GDAL, or, with the process
+    cache on, applied to the layer kept in memory; see
+    boundary_store.read_file). When the province layer is the census
+    division geometry (_province_names_if_cd_geometry) it is built from the
+    census division read instead of reading the same geometry twice."""
     import geopandas as gpd
 
-    out = {}
-    for name, (fields, _uid) in CA_LAYERS.items():
-        path = canada_layer_path(boundaries_dir, name)
-        kwargs = {}
-        if points_lonlat:
-            try:
-                from shapely.geometry import Point
-                crs = store.layer_crs(path)
-                pts = gpd.GeoSeries([Point(x, y) for x, y in points_lonlat],
-                                    crs="EPSG:4326").to_crs(crs)
-                minx, miny, maxx, maxy = pts.total_bounds
-                kwargs["bbox"] = (minx - 1, miny - 1, maxx + 1, maxy + 1)
-            except Exception:
-                kwargs = {}
-        gdf = store.read_file(path, **kwargs)
+    def bbox_kwargs(path):
+        if not points_lonlat:
+            return {}
+        try:
+            from shapely.geometry import Point
+            crs = store.layer_crs(path)
+            pts = gpd.GeoSeries([Point(x, y) for x, y in points_lonlat],
+                                crs="EPSG:4326").to_crs(crs)
+            minx, miny, maxx, maxy = pts.total_bounds
+            return {"bbox": (minx - 1, miny - 1, maxx + 1, maxy + 1)}
+        except Exception:
+            return {}
+
+    def select(gdf, fields):
         for col in fields:
             if col not in gdf.columns:
                 gdf[col] = None
         gdf = gdf[list(fields) + ["geometry"]].copy()
         for col in fields:
-            gdf[col] = gdf[col].map(lambda v: None if v is None or v != v
-                                    else str(v).strip())
-        out[name] = gdf
-    return out
+            gdf[col] = gdf[col].map(_norm_attr)
+        return gdf
+
+    province_names = _province_names_if_cd_geometry(boundaries_dir)
+    raw = {}
+    for name in CA_LAYERS:
+        if name == PROVINCE_LAYER and province_names is not None:
+            continue
+        path = canada_layer_path(boundaries_dir, name)
+        raw[name] = store.read_file(path, **bbox_kwargs(path))
+    if province_names is not None:
+        cd = raw[CD_LAYER]
+        uids = [_norm_attr(v) for v in cd["PRUID"]] if "PRUID" in cd.columns \
+            else [None] * len(cd)
+        raw[PROVINCE_LAYER] = gpd.GeoDataFrame(
+            {"PRUID": uids,
+             "PRENAME": [province_names.get(u, (None, None))[0] for u in uids],
+             "PRFNAME": [province_names.get(u, (None, None))[1] for u in uids]},
+            geometry=cd.geometry.values, crs=cd.crs, index=cd.index)
+    return {name: select(raw[name], fields)
+            for name, (fields, _uid) in CA_LAYERS.items()}
 
 
 def load_ca_province_features(boundaries_dir: str) -> list[tuple] | None:

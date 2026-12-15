@@ -10,8 +10,9 @@
   Census shapefiles and the five Statistics Canada 2021 layers built by
   build_canada_boundaries.py, all read in place from the configured boundary
   location (boundary_store.default_base(): base_uri in geoappend.ini unless
-  GEOAPPEND_BOUNDARIES_URI overrides it). They skip with the reason when
-  geopandas is absent or the location lacks a layer or cannot be reached.
+  GEOAPPEND_BOUNDARIES_URI overrides it). They fail with the reason when
+  geopandas is absent or the location lacks a layer or cannot be reached, and
+  skip only when no boundary location is configured (real_data.py).
 """
 
 from __future__ import annotations
@@ -23,10 +24,12 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import boundary_store as store
 import geolib
 import geo_enricher
+import real_data
 import test_geo_enricher as tge
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -647,26 +650,13 @@ class CountryConditionalColumnsTest(unittest.TestCase):
 # Real data.
 # ---------------------------------------------------------------------------
 
-def _real_dir():
-    """(location, None) when the configured boundary location holds the US
-    shapefiles and all five Canada layers, else (None, reason)."""
-    base, reason = store.configured()
-    if base is None:
-        return None, reason
-    reason = store.check(store.join(
-        base, "cb_2024_us_county_500k", "cb_2024_us_county_500k.shp"))
-    if reason:
-        return None, reason
-    missing = geolib.missing_canada_layers(base)
-    if missing:
-        return None, (f"Canada layers {missing} absent from {base} (build them "
-                      f"with build_canada_boundaries.py)")
-    return base, None
+class RealCanadaDataTestCase(real_data.RealDataTestCase):
+    """Needs geopandas, the US county shapefile and all five Canada layers
+    built by build_canada_boundaries.py at the boundary location."""
 
+    REQUIRES = (real_data.US_COUNTY_SHP,) + real_data.canada_layers()
+    REQUIRES_GEOPANDAS = True
 
-REAL_DIR, REAL_SKIP = (None, "geopandas/shapely not importable in this interpreter")
-if HAS_GP:
-    REAL_DIR, REAL_SKIP = _real_dir()
 
 # name: (lat, lon, country, province, cma code or None, fsa first letter or None)
 REAL_CA = [
@@ -708,16 +698,6 @@ REAL_US_COUNTY_MARKET = {
 }
 
 
-# The synthetic crosswalk for REAL_US lives in a temporary directory removed
-# when this module's tests end (tearDownModule) or, failing that, at exit.
-_REAL_US_TMP = tempfile.TemporaryDirectory() if REAL_DIR else None
-
-
-def tearDownModule():
-    if _REAL_US_TMP is not None:
-        _REAL_US_TMP.cleanup()
-
-
 def _write_real_us_crosswalk(d: str) -> str:
     """Write the synthetic crosswalk for REAL_US into d, return its path."""
     path = os.path.join(d, "us_test_crosswalk.csv")
@@ -729,8 +709,14 @@ def _write_real_us_crosswalk(d: str) -> str:
     return path
 
 
-REAL_US_CROSSWALK = (_write_real_us_crosswalk(_REAL_US_TMP.name)
-                     if _REAL_US_TMP is not None else None)
+def _real_us_crosswalk(cls) -> str:
+    """The synthetic crosswalk for REAL_US, written into a temporary directory
+    removed when the test class ends."""
+    tmp = tempfile.TemporaryDirectory()
+    cls.addClassCleanup(tmp.cleanup)
+    return _write_real_us_crosswalk(tmp.name)
+
+
 REAL_WATER = [
     ("Lake Erie open water", 42.2000, -81.2000),
     ("Lake Ontario open water", 43.6000, -77.8000),
@@ -738,16 +724,16 @@ REAL_WATER = [
 ]
 
 
-@unittest.skipUnless(REAL_DIR, REAL_SKIP or "")
-class RealCanadaTest(unittest.TestCase):
+class RealCanadaTest(RealCanadaDataTestCase):
     @classmethod
     def setUpClass(cls):
+        super().setUpClass()
         pts = ([(n, la, lo) for n, la, lo, *_ in REAL_CA]
                + [(n, la, lo) for n, la, lo, *_ in REAL_US]
                + list(REAL_WATER))
         raw = geo_enricher.assign_geopandas(
             [{"idx": i, "lat": la, "lon": lo} for i, (_n, la, lo) in enumerate(pts)],
-            REAL_DIR, REAL_US_CROSSWALK)
+            cls.real_dir, _real_us_crosswalk(cls))
         cls.out = {n: raw[i] for i, (n, _la, _lo) in enumerate(pts)}
 
     def test_canadian_points(self):
@@ -797,7 +783,7 @@ class RealCanadaTest(unittest.TestCase):
                 self.assertTrue(all(g[k] is None for k in CA))
 
     def test_market_province_columns_from_the_reference(self):
-        ref = geolib.load_canada_market_reference(REAL_DIR)
+        ref = geolib.load_canada_market_reference(self.real_dir)
         for name, _la, _lo, _prov, cma, _fsa in REAL_CA:
             g = self.out[name]
             with self.subTest(point=name):
@@ -826,10 +812,14 @@ def _real_csv(path, rows):
             w.writerow([f"p{i:02d}", name, la, lo, "XX", "999"])
 
 
-@unittest.skipUnless(REAL_DIR, REAL_SKIP or "")
-class RealFileCountryMixTest(unittest.TestCase):
+class RealFileCountryMixTest(RealCanadaDataTestCase):
     """A US only, a Canada only and a mixed US and Canada file, end to end
     through enrich() on the real layers."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.crosswalk = _real_us_crosswalk(cls)
 
     CA_ROWS = [(n, la, lo) for n, la, lo, *_ in REAL_CA]
     US_ROWS = [(n, la, lo) for n, la, lo, *_ in REAL_US]
@@ -838,8 +828,8 @@ class RealFileCountryMixTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             src, out = os.path.join(t, "in.csv"), os.path.join(t, "out.csv")
             _real_csv(src, rows)
-            summary, printed = _enrich_quiet(src, REAL_DIR, out,
-                                              market_crosswalk=REAL_US_CROSSWALK)
+            summary, printed = _enrich_quiet(src, self.real_dir, out,
+                                              market_crosswalk=self.crosswalk)
             with open(out, newline="") as f:
                 reader = csv.DictReader(f)
                 got = list(reader)
@@ -913,6 +903,107 @@ class RealFileCountryMixTest(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+@unittest.skipUnless(HAS_GP, "geopandas/shapely not importable in this interpreter")
+class CanadaReadReductionTest(unittest.TestCase):
+    """The two read reductions of load_canada_layers and the enricher give the
+    same result as reading everything: the province layer built from the
+    census division read when the two share their geometry files, and the
+    Canada layers left unread when no point lies within their extent."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        _build(self.d, gp=True)
+        self.pts = [(SYN[n][1], SYN[n][0]) for n in SYN]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _province_as_cd_geometry(self, names=None):
+        """Rewrite the province layer as build_canada_boundaries.py does when
+        the source has no province file: the census division geometry, each
+        row carrying its province attributes."""
+        import geopandas as gpd
+
+        names = names or {"35": ("Ontario", "Ontario"), "24": ("Quebec", "Québec")}
+        cd = gpd.read_file(geolib.canada_layer_path(self.d, "lcd_000b21a_e"))
+        pr = gpd.GeoDataFrame(
+            {"PRUID": list(cd["PRUID"]),
+             "PRENAME": [names[u][0] for u in cd["PRUID"]],
+             "PRFNAME": [names[u][1] for u in cd["PRUID"]]},
+            geometry=cd.geometry.values, crs=cd.crs)
+        pr.to_file(geolib.canada_layer_path(self.d, "lpr_000b21a_e"),
+                   driver="ESRI Shapefile", encoding="UTF-8")
+
+    def _assert_layers_equal(self, got, want):
+        self.assertEqual(list(got), list(want))
+        for name in want:
+            with self.subTest(layer=name):
+                self.assertEqual(list(got[name].columns), list(want[name].columns))
+                self.assertEqual(list(got[name].index), list(want[name].index))
+                self.assertEqual(got[name].crs, want[name].crs)
+                cols = [c for c in want[name].columns if c != "geometry"]
+                self.assertEqual(got[name][cols].values.tolist(),
+                                 want[name][cols].values.tolist())
+                self.assertEqual(list(got[name].geometry.to_wkb()),
+                                 list(want[name].geometry.to_wkb()))
+
+    def test_shared_province_read_equals_the_separate_read(self):
+        self._province_as_cd_geometry()
+        self.assertTrue(store.same_object(
+            geolib.canada_layer_path(self.d, "lpr_000b21a_e"),
+            geolib.canada_layer_path(self.d, "lcd_000b21a_e")))
+        self.assertEqual(geolib._province_names_if_cd_geometry(self.d),
+                         {"35": ("Ontario", "Ontario"), "24": ("Quebec", "Québec")})
+        for pts in (None, self.pts, [self.pts[0]]):
+            shared = geolib.load_canada_layers(self.d, pts)
+            with mock.patch.object(geolib, "_province_names_if_cd_geometry",
+                                   return_value=None):
+                separate = geolib.load_canada_layers(self.d, pts)
+            self._assert_layers_equal(shared, separate)
+
+    def test_province_layer_with_its_own_geometry_is_read_separately(self):
+        # The fixture's province layer has two province polygons, not the
+        # census division geometry, so the read is never shared.
+        self.assertIsNone(geolib._province_names_if_cd_geometry(self.d))
+        layers = geolib.load_canada_layers(self.d)
+        self.assertEqual(sorted(layers["lpr_000b21a_e"]["PRUID"]), ["24", "35"])
+
+    def test_two_names_for_one_province_are_never_shared(self):
+        import geopandas as gpd
+
+        self._province_as_cd_geometry()
+        path = geolib.canada_layer_path(self.d, "lpr_000b21a_e")
+        pr = gpd.read_file(path)
+        pr.loc[0, "PRENAME"] = "Ontario West"
+        pr.to_file(path, driver="ESRI Shapefile", encoding="UTF-8")
+        self.assertIsNone(geolib._province_names_if_cd_geometry(self.d))
+
+    def test_extent_test(self):
+        near = dict(zip(SYN, geolib.could_be_in_canada(self.d, self.pts)))
+        for n in ("cma", "offshore", "us"):
+            self.assertIn(n, near)
+        self.assertTrue(near["cma"])
+        self.assertFalse(near["offshore"])
+        self.assertEqual(geolib.could_be_in_canada(self.d, []), [])
+
+    def test_extent_unreadable_keeps_every_point(self):
+        with mock.patch.object(geolib, "canada_layer_bounds",
+                               side_effect=OSError("unreadable")):
+            self.assertEqual(geolib.could_be_in_canada(self.d, self.pts),
+                             [True] * len(self.pts))
+
+    def test_no_canada_read_for_points_outside_every_extent(self):
+        pts = [{"idx": 0, "lat": SYN["offshore"][0], "lon": SYN["offshore"][1]}]
+        want = geo_enricher.assign_geopandas(pts, self.d)
+        with mock.patch.object(geolib, "load_canada_layers",
+                               side_effect=AssertionError("read")) as load:
+            got = geo_enricher.assign_geopandas(pts, self.d)
+        load.assert_not_called()
+        self.assertEqual(got, want)
+        self.assertEqual(got[0]["country"], "OUTSIDE_US")
+
+
 class RepairGeometriesTest(unittest.TestCase):
     @unittest.skipUnless(HAS_GP, "geopandas/shapely not importable in this interpreter")
     def test_bowtie_repaired_to_two_lobes_valid_untouched(self):
@@ -968,37 +1059,33 @@ class RepairGeometriesTest(unittest.TestCase):
                              ("CA", "3501001"), i)
 
 
-@unittest.skipUnless(REAL_DIR, REAL_SKIP or "")
-class RealRepairedGeometryTest(unittest.TestCase):
+class RealRepairedGeometryTest(RealCanadaDataTestCase):
     """For every feature the Statistics Canada source file carries with an
     invalid geometry, a point inside its repaired polygon in the built layer
     resolves to that feature (or, where repaired features of one layer share
     the point, to the lowest unique id among them)."""
 
-    # The Statistics Canada source shapefiles: GEOAPPEND_CANADA_SOURCE_DIR (a
-    # local directory or an s3:// URI), else statcan_source at the boundary
-    # location.
-    SOURCE = (os.environ.get("GEOAPPEND_CANADA_SOURCE_DIR")
-              or (store.join(REAL_DIR, "statcan_source") if REAL_DIR else ""))
-
     def test_points_inside_repaired_polygons(self):
         import geopandas as gpd
         import build_canada_boundaries as bcb
 
+        # The Statistics Canada source shapefiles: GEOAPPEND_CANADA_SOURCE_DIR
+        # (a local directory or an s3:// URI), else statcan_source at the
+        # boundary location (real_data.canada_source).
+        source = real_data.canada_source()
         checked = {}
         for name in ("lcd_000b21a_e", "lcsd000b21a_e", "lfsa000b21a_e",
                      "lcma000b21a_e"):
-            path = bcb.find_source(self.SOURCE, name) if store.isdir(
-                self.SOURCE) else None
+            path = bcb.find_source(source, name)
             if not path:
-                self.skipTest(f"Statistics Canada source {name}.shp not under "
-                              f"{self.SOURCE} (set GEOAPPEND_CANADA_SOURCE_DIR)")
+                self.fail(f"Statistics Canada source {name}.shp not under "
+                          f"{source}")
             fields, uid = geolib.CA_LAYERS[name]
             # The source is read once here and not kept in memory.
             src = store.read_file(path, cache=False)
             bad = set(src.loc[~src.is_valid, uid].astype(str))
             del src
-            built = store.read_file(geolib.canada_layer_path(REAL_DIR, name))
+            built = store.read_file(geolib.canada_layer_path(self.real_dir, name))
             built[uid] = built[uid].astype(str)
             self.assertTrue(built.is_valid.all(), f"{name} has invalid geometry")
             target = built[built[uid].isin(bad)]
@@ -1013,7 +1100,7 @@ class RealRepairedGeometryTest(unittest.TestCase):
                 "EPSG:4326")
             raw = geo_enricher.assign_geopandas(
                 [{"idx": i, "lat": p.y, "lon": p.x} for i, p in enumerate(pts)],
-                REAL_DIR)
+                self.real_dir)
             col = {"lcd_000b21a_e": "ca_cd_uid", "lcsd000b21a_e": "ca_csd_uid",
                    "lfsa000b21a_e": "ca_fsa", "lcma000b21a_e": "ca_cma_code"}[name]
             for i, (want, _p) in enumerate(reps):

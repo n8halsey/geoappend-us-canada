@@ -171,7 +171,7 @@ missing) a Canadian point still gets `country = CA` and its province from the
 simplified `ca_provinces.geojson`, the finer Canada columns and the Market
 stay blank, and one plain warning states how many rows were affected and that
 geopandas is needed for the rest. A Canadian point is therefore never silently
-labelled OUTSIDE_US; when neither the layers nor `ca_provinces.geojson` are
+labeled OUTSIDE_US; when neither the layers nor `ca_provinces.geojson` are
 present, the warning instead says how many points outside the US were not
 tested against Canada.
 
@@ -275,18 +275,22 @@ every Canada rule (country CA, each Canada column, CMA versus census
 agglomeration versus outside, the 602 Market collision, the fallback warning
 and its row count, water to OUTSIDE_US, US precedence on the border, and mixed
 US and Canadian input order). Its real-data tests resolve real Canadian and
-border points and run when the boundary location holds the US shapefiles
-and the five Canada layers; otherwise they skip, saying which layer is missing
-or why the location could not be reached. `test_us_regression.py` compares the US output
+border points against the US shapefiles and the five Canada layers at the
+boundary location; they fail, saying which layer is missing or why the
+location could not be reached, when one is not there. `test_us_regression.py` compares the US output
 for fixed point sets against stored golden files, byte for byte. The golden files of the real boundary set have
 blank Market columns, so that test skips when the boundary location holds its
 own `county_market_crosswalk.csv`.
 
 Every real-data test reads the configured boundary location (`geoappend.ini`,
 or `GEOAPPEND_BOUNDARIES_URI`) in place. For an `s3://` location, run the suite
-with AWS credentials that can read it. A real-data test skips, saying why, when
-geopandas is missing or the location cannot be reached or lacks the files the
-test needs.
+with AWS credentials that can read it. A real-data test skips only when no
+boundary location is configured, which includes a `base_uri` folder that does
+not exist yet, such as `./boundaries` before it is built. Otherwise a missing
+geopandas, an unreachable location, bad credentials, a wrong prefix or a
+missing file fails it with the reason (`real_data.py`). `test_boundary_store.py`
+tests `boundary_store.py` itself against a local moto S3 server
+(`moto[server]` in `requirements.txt`) and needs no AWS access.
 
 `test_reference_data.py` fails if `reference/` or `reference/MANIFEST.md` is
 missing, if a file's SHA-256 differs from the manifest, or if the loader does not
@@ -302,7 +306,7 @@ through the geopandas path, using a small synthetic crosswalk that the test
 writes itself, and runs `build_boundaries.py` against the boundary location
 into a temporary directory that is deleted when the test ends. When the
 location also holds the GeoJSONs `build_boundaries.py` writes, it runs the
-pure-Python real-data tests (otherwise they skip, saying so). The
+pure-Python real-data tests (otherwise they fail, saying so). The
 synthetic-fixture tests need no downloads.
 
 The enricher tests build a tiny synthetic boundary fixture in a temp directory, so they

@@ -10,7 +10,7 @@ when reference/ is missing or a file no longer matches the manifest.
 * The manifest matches the files, and the example crosswalk has the documented
   header, invented Market codes only, and zip grain rows.
 * The loader reads the example, finds a crosswalk by name in the boundaries
-  directory, honours an explicit path over that file, and with no crosswalk at
+  directory, honors an explicit path over that file, and with no crosswalk at
   all returns an empty crosswalk instead of failing.
 """
 

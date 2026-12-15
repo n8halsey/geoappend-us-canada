@@ -8,8 +8,10 @@ Two layers:
 * Synthetic tests (always run): a tiny fixture with one whole county and one
   county-equivalent split across two Markets by two towns.
 * Real boundary tests (run against the configured boundary location,
-  boundary_store.default_base(), when it holds the GeoJSONs
-  build_boundaries.py writes, skipped with the reason otherwise): known Connecticut and Texas points resolve to the right county
+  boundary_store.default_base(), which must hold the GeoJSONs
+  build_boundaries.py writes and the Census shapefiles; a test fails with the
+  reason when one is absent or the location cannot be reached, and skips only
+  when no boundary location is configured, see real_data.py): known Connecticut and Texas points resolve to the right county
   and to the SYNTHETIC Market that a crosswalk written by the test assigns
   that county. No real Market code or name is used anywhere in this file.
 """
@@ -25,14 +27,7 @@ import unittest
 import boundary_store as store
 import geolib
 import geo_enricher
-
-# The configured boundary location (base_uri in geoappend.ini unless
-# GEOAPPEND_BOUNDARIES_URI overrides it), the same one every real-data suite
-# reads.
-REAL_DIR, REAL_GEOJSON_SKIP = store.configured()
-if REAL_DIR:
-    REAL_GEOJSON_SKIP = (store.check(store.join(REAL_DIR, "states.geojson"))
-                         or store.check(store.join(REAL_DIR, "counties.geojson")))
+import real_data
 
 
 def _square(min_lon, min_lat, max_lon, max_lat):
@@ -147,10 +142,12 @@ def write_real_test_crosswalk(d: str) -> str:
     return path
 
 
-@unittest.skipIf(REAL_GEOJSON_SKIP,
-                 f"boundary GeoJSONs built by build_boundaries.py not available: "
-                 f"{REAL_GEOJSON_SKIP}")
-class RealBoundaryTests(unittest.TestCase):
+class RealBoundaryTests(real_data.RealDataTestCase):
+    """The pure-Python path on the boundary GeoJSONs build_boundaries.py
+    writes, read from the configured boundary location."""
+
+    REQUIRES = ("states.geojson", "counties.geojson")
+
     POINTS = [
         # name, lat, lon, expected county GEOID
         ("Stamford", 41.0534, -73.5387, "09190"),
@@ -172,11 +169,12 @@ class RealBoundaryTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        super().setUpClass()
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         cw = write_real_test_crosswalk(tmp.name)
         pts = [{"idx": i, "lat": p[1], "lon": p[2]} for i, p in enumerate(cls.POINTS)]
-        cls.out = geo_enricher.assign_pure_python(pts, REAL_DIR, cw)
+        cls.out = geo_enricher.assign_pure_python(pts, cls.real_dir, cw)
 
     def test_known_points_resolve_to_expected_county_and_market(self):
         for i, (name, _lat, _lon, county) in enumerate(self.POINTS):
@@ -186,41 +184,23 @@ class RealBoundaryTests(unittest.TestCase):
                 self.assertEqual(self.out[i]["market_code"], want)
 
 
-REAL_SHP_SKIP = (store.check(store.join(
-    REAL_DIR, "cb_2024_us_county_500k", "cb_2024_us_county_500k.shp"))
-    if REAL_DIR else REAL_GEOJSON_SKIP)
-
-
-def _shapefile_dir():
-    """The configured boundary location when it holds the real Census
-    shapefiles, or None (reason in REAL_SHP_SKIP)."""
-    return None if REAL_SHP_SKIP else REAL_DIR
-
-
-try:
-    import geopandas  # noqa: F401
-    import shapely  # noqa: F401
-    _HAS_GEOPANDAS = True
-except Exception:
-    _HAS_GEOPANDAS = False
-
-
-@unittest.skipUnless(_HAS_GEOPANDAS and _shapefile_dir(),
-                     "needs geopandas and the real Census shapefiles at the "
-                     f"boundary location ({REAL_SHP_SKIP or 'geopandas missing'})")
-class RealShapefileMarketTests(unittest.TestCase):
+class RealShapefileMarketTests(real_data.RealDataTestCase):
     """The full fidelity geopandas path on the real cb_2024 shapefiles, with a
     SYNTHETIC crosswalk written by the test and passed as market_crosswalk."""
+
+    REQUIRES = (real_data.US_COUNTY_SHP,)
+    REQUIRES_GEOPANDAS = True
 
     POINTS = RealBoundaryTests.POINTS
 
     @classmethod
     def setUpClass(cls):
+        super().setUpClass()
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         cw = write_real_test_crosswalk(tmp.name)
         pts = [{"idx": i, "lat": p[1], "lon": p[2]} for i, p in enumerate(cls.POINTS)]
-        cls.out = geo_enricher.assign_geopandas(pts, _shapefile_dir(), cw)
+        cls.out = geo_enricher.assign_geopandas(pts, cls.real_dir, cw)
 
     def test_known_points_resolve_to_expected_county_and_market(self):
         for i, (name, _lat, _lon, county) in enumerate(self.POINTS):
@@ -233,13 +213,14 @@ class RealShapefileMarketTests(unittest.TestCase):
                                  want[1].title() if want[1] else None)
 
 
-@unittest.skipUnless(_HAS_GEOPANDAS and _shapefile_dir(),
-                     "needs geopandas and the real Census shapefiles at the "
-                     f"boundary location ({REAL_SHP_SKIP or 'geopandas missing'})")
-class RealBuildBoundariesTest(unittest.TestCase):
+class RealBuildBoundariesTest(real_data.RealDataTestCase):
     """build_boundaries.py reads its sources in place from the boundary
     location and writes only to the caller's output directory (here a temp
     directory removed when the test ends, pass or fail)."""
+
+    REQUIRES = ("cb_2024_us_state_500k/cb_2024_us_state_500k.shp",
+                real_data.US_COUNTY_SHP)
+    REQUIRES_GEOPANDAS = True
 
     def test_build_from_boundary_location_into_temp_dir(self):
         import contextlib
@@ -253,7 +234,7 @@ class RealBuildBoundariesTest(unittest.TestCase):
         # (48113) is in the 2021 file, the Connecticut planning regions being
         # absent from it.
         with_markets = store.exists(store.join(
-            REAL_DIR, "cb_2021_us_county_500k", "cb_2021_us_county_500k.shp"))
+            self.real_dir, "cb_2021_us_county_500k", "cb_2021_us_county_500k.shp"))
         with tempfile.TemporaryDirectory() as tmp, \
                 tempfile.TemporaryDirectory() as out:
             if with_markets:

@@ -14,3 +14,4 @@ pyproj>=3.6
 boto3>=1.28
 # tests
 pytest>=7
+moto[server]>=5

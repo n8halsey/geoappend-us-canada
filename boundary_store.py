@@ -26,13 +26,20 @@ and credential_process profiles work the same as static keys. They are handed
 to GDAL as in memory config options only, never written to a file, an
 environment variable or a log.
 
-Within one process each S3 layer is read once: ``read_file`` keeps the full
-layer in memory and answers later reads, including bounding box reads, from
-that copy. A shapefile without a spatial index has to be scanned end to end by
-GDAL even for a bounding box read (on the Statistics Canada census division
-layer a one feature bounding box read fetched all 278 MB of the ``.shp``), so
-reading the whole layer once and filtering in memory never reads more bytes
-than the bounding box read it replaces, and every later read costs nothing.
+Layers are not kept by default. A one off read (a command line run) streams
+the layer and keeps only what the caller asked for: a bounding box read is
+handed to GDAL, which returns only the matching features, so a run near
+Toronto holds a few Canadian features, never whole national layers. A
+shapefile without a spatial index is still scanned end to end by GDAL for a
+bounding box read (on the Statistics Canada census division layer a one
+feature bounding box read fetches all 278 MB of the ``.shp``), but the bytes
+are filtered as they stream and are not held.
+
+The process layer cache is an explicit choice, for a caller that reads the
+same layers many times (the test suite turns it on through
+``real_data.RealDataTestCase``): ``use_layer_cache(True)``, or ``cache=True``
+on one read. A cached layer is read whole once per process and later reads,
+bounding box reads included, are answered from that copy.
 """
 
 from __future__ import annotations
@@ -128,22 +135,34 @@ def _split(uri: str) -> tuple[str, str]:
     return bucket, key
 
 
+def _squash(key: str) -> str:
+    """key with every run of slashes reduced to one."""
+    while "//" in key:
+        key = key.replace("//", "/")
+    return key
+
+
 def join(base: str, *parts: str) -> str:
-    """Join path parts onto a local directory or an s3:// URI."""
+    """Join path parts onto a local directory or an s3:// URI. On S3 a
+    leading, trailing or repeated slash in base or a part never yields an
+    empty key segment: join("s3://b/p//", "/a//b.shp") is "s3://b/p/a/b.shp"."""
     if is_s3(base):
-        out = base.rstrip("/")
-        for p in parts:
-            p = str(p).strip("/")
-            if p:
-                out += "/" + p
-        return out
+        bucket, key = _split(base)
+        segs = [_squash(key).strip("/")]
+        segs += [_squash(str(p)).strip("/") for p in parts]
+        key = "/".join(s for s in segs if s)
+        return _S3 + bucket + ("/" + key if key else "")
     return os.path.join(base, *parts)
 
 
 def dirname(path: str) -> str:
-    """Parent of a local path (absolute) or of an s3:// URI."""
+    """Parent of a local path (absolute) or of an s3:// URI. The bucket root
+    is its own parent, as "/" is locally: dirname("s3://b") is "s3://b"."""
     if is_s3(path):
-        return path.rstrip("/").rsplit("/", 1)[0]
+        bucket, key = _split(path)
+        key = _squash(key).strip("/")
+        parent = key.rsplit("/", 1)[0] if "/" in key else ""
+        return _S3 + bucket + ("/" + parent if parent else "")
     return os.path.dirname(os.path.abspath(path))
 
 
@@ -161,8 +180,16 @@ _client = None
 _exists_cache: dict[str, bool] = {}
 _bytes_cache: dict[str, bytes] = {}
 _layer_cache: dict[tuple, object] = {}
-_crs_cache: dict[str, object] = {}
+_info_cache: dict[str, dict] = {}
 _gdal_creds: tuple | None = None
+_use_layer_cache = False
+
+
+def use_layer_cache(on: bool = True) -> None:
+    """Turn the process layer cache on or off for every later read_file call
+    that does not pass cache itself. Off by default (see the module notes)."""
+    global _use_layer_cache
+    _use_layer_cache = bool(on)
 
 
 def _boto3():
@@ -250,11 +277,15 @@ def isdir(path: str) -> bool:
 
 def listdir(path: str) -> list[str]:
     """Sorted names directly under a local directory or an S3 prefix (file
-    names and sub prefix names, like os.listdir)."""
+    names and sub prefix names, like os.listdir). An S3 prefix with no
+    objects lists as [], like an empty local directory (S3 has no empty
+    directories, so an absent prefix lists the same way); a listing error
+    (credentials, access, network) is raised."""
     if not is_s3(path):
         return sorted(os.listdir(path))
     bucket, key = _split(path)
-    prefix = key.rstrip("/") + "/" if key else ""
+    key = _squash(key).strip("/")
+    prefix = key + "/" if key else ""
     names: set[str] = set()
     pages = _s3().get_paginator("list_objects_v2").paginate(
         Bucket=bucket, Prefix=prefix, Delimiter="/")
@@ -265,8 +296,6 @@ def listdir(path: str) -> list[str]:
             name = obj["Key"][len(prefix):]
             if name:
                 names.add(name)
-    if not names:
-        raise FileNotFoundError(f"no objects under {path}")
     return sorted(names)
 
 
@@ -289,19 +318,20 @@ def read_bytes(path: str) -> bytes:
 
 
 def open_text(path: str, encoding: str | None = None, newline: str | None = None):
-    """A text file object for a small file. Local files open exactly as
-    open(path, encoding=encoding, newline=newline) would; S3 objects are read
-    into memory (UTF-8 unless encoding says otherwise)."""
+    """A text file object for a small file, UTF-8 unless encoding says
+    otherwise, whatever the locale. Local files are opened with open(); S3
+    objects are read into memory."""
     if not is_s3(path):
-        return open(path, encoding=encoding, newline=newline)
+        return open(path, encoding=encoding or "utf-8", newline=newline)
     return io.TextIOWrapper(io.BytesIO(read_bytes(path)),
                             encoding=encoding or "utf-8", newline=newline)
 
 
 def load_json(path: str):
-    """Parsed JSON (GeoJSON) document from a local file or an S3 object."""
+    """Parsed JSON (GeoJSON) document from a local file or an S3 object,
+    decoded as UTF-8 whatever the locale."""
     if not is_s3(path):
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
     return json.loads(read_bytes(path))
 
@@ -343,40 +373,79 @@ def gdal_path(path: str) -> str:
     return f"/vsis3/{bucket}/{key}"
 
 
-def layer_crs(path: str):
-    """The layer's CRS as pyogrio.read_info reports it (header reads only)."""
+def same_object(a: str, b: str) -> bool:
+    """True when a and b hold the same bytes: two S3 objects with equal size
+    and ETag, or two local files with equal contents. False when either is
+    absent or when one is local and the other on S3. Errors other than not
+    found are raised."""
+    if is_s3(a) != is_s3(b):
+        return False
+    if not is_s3(a):
+        import filecmp
+
+        if not (os.path.isfile(a) and os.path.isfile(b)):
+            return False
+        return filecmp.cmp(a, b, shallow=False)
+    _boto3()
+    from botocore.exceptions import ClientError
+
+    heads = []
+    for p in (a, b):
+        bucket, key = _split(p)
+        try:
+            h = _s3().head_object(Bucket=bucket, Key=key)
+        except ClientError as err:
+            if _not_found(err):
+                return False
+            raise
+        heads.append((h["ContentLength"], h["ETag"]))
+    return heads[0] == heads[1]
+
+
+def layer_info(path: str) -> dict:
+    """pyogrio.read_info for the layer (header reads only: CRS, feature
+    count, total_bounds, fields); kept for the process for S3 layers."""
     import pyogrio
 
     if not is_s3(path):
-        return pyogrio.read_info(path)["crs"]
-    if path not in _crs_cache:
-        _crs_cache[path] = pyogrio.read_info(gdal_path(path))["crs"]
-    return _crs_cache[path]
+        return pyogrio.read_info(path)
+    if path not in _info_cache:
+        _info_cache[path] = pyogrio.read_info(gdal_path(path))
+    return _info_cache[path]
 
 
-def read_file(path: str, bbox: tuple | None = None, cache: bool = True,
+def layer_crs(path: str):
+    """The layer's CRS as pyogrio.read_info reports it (header reads only)."""
+    return layer_info(path)["crs"]
+
+
+def read_file(path: str, bbox: tuple | None = None, cache: bool | None = None,
               **kwargs):
     """gpd.read_file for a local path or an s3:// URI.
 
     Local paths are read exactly as before (bbox passed to the reader). An S3
-    layer is streamed through /vsis3/; with cache=True (the default) it is
-    read whole once per process and kept in memory, and a bbox read returns
-    the features whose geometry intersects the box, in file order, the same
-    rows GDAL's own bounding box filter returns. cache=False streams it
-    without keeping it (for a one off read of a large source layer)."""
+    layer is streamed through /vsis3/. Without the process cache (the
+    default) a bbox read is handed to GDAL and only the matching features are
+    kept. With the cache (cache=True, or use_layer_cache(True) and cache
+    left None) the layer is read whole once per process and kept in memory,
+    and a bbox read returns the features whose geometry intersects the box,
+    in file order. cache=False never uses the process cache."""
     import geopandas as gpd
 
     if not is_s3(path):
         if bbox is not None:
             kwargs["bbox"] = bbox
         return gpd.read_file(path, **kwargs)
+    if cache is None:
+        cache = _use_layer_cache
     if not cache:
         if bbox is not None:
             kwargs["bbox"] = bbox
+        log.debug("boundary_store: streaming %s (not cached)", path)
         return gpd.read_file(gdal_path(path), **kwargs)
     key = (path, tuple(sorted(kwargs.items())))
     if key not in _layer_cache:
-        log.debug("boundary_store: streaming %s", path)
+        log.debug("boundary_store: streaming %s into the process cache", path)
         _layer_cache[key] = gpd.read_file(gdal_path(path), **kwargs)
     gdf = _layer_cache[key]
     if bbox is None:
@@ -393,12 +462,13 @@ def clear_cache() -> None:
     _exists_cache.clear()
     _bytes_cache.clear()
     _layer_cache.clear()
-    _crs_cache.clear()
+    _info_cache.clear()
 
 
 def check(path: str) -> str | None:
     """None when path exists, else a plain reason it cannot be used (absent,
-    or the error reaching it). For test skip conditions."""
+    or the error reaching it). Used by real_data.require, which fails a real
+    data test with this reason."""
     try:
         if exists(path):
             return None
@@ -409,7 +479,8 @@ def check(path: str) -> str | None:
 
 def configured() -> tuple[str | None, str | None]:
     """(location, None) for the configured boundary location, or (None,
-    reason) when none is configured. For test skip conditions."""
+    reason) when none is configured. real_data.configured_base builds the
+    test gate on it."""
     try:
         return default_base(), None
     except ValueError as err:
