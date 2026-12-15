@@ -11,13 +11,18 @@ files) plus an optional county FIPS to Market crosswalk that the user supplies.
 from __future__ import annotations
 
 import csv
-import json
 import os
 from collections import defaultdict
+
+import boundary_store as store
 
 # geopandas is imported LAZILY inside load_boundaries (the only consumer) so this
 # module's pure helpers (detect_columns, load_crosswalk) import without the heavy
 # geospatial stack.
+#
+# Every boundaries_dir below is a boundary location: an s3:// URI or a local
+# directory (boundary_store.default_base() when the caller has no other). All
+# reads of it go through boundary_store; only REFERENCE_DIR is always local.
 
 # Columns we trust from input files (case and space insensitive aliases).
 ID_ALIASES = ("venue id", "venueid", "screen id", "screenid", "id", "unique id")
@@ -89,30 +94,30 @@ def find_crosswalk(boundaries_dir: str, crosswalk_path: str | None = None) -> st
     """Path of the user supplied county to Market crosswalk, or None.
 
     An explicit crosswalk_path (the --market-crosswalk option) wins and must
-    exist. Otherwise county_market_crosswalk.csv in the boundaries directory is
-    used when present. None means no crosswalk was supplied, and every US row
-    then keeps a blank market_code and market_name.
+    exist. Otherwise county_market_crosswalk.csv at the boundary location is
+    used when present. Either may be a local path or an s3:// URI. None means
+    no crosswalk was supplied, and every US row then keeps a blank market_code
+    and market_name.
     """
     if crosswalk_path:
-        if not os.path.isfile(crosswalk_path):
+        if not store.isfile(crosswalk_path):
             raise FileNotFoundError(
                 f"Market crosswalk not found: {crosswalk_path}")
         return crosswalk_path
-    path = os.path.join(boundaries_dir, CROSSWALK_FILE)
-    return path if os.path.isfile(path) else None
+    path = store.join(boundaries_dir, CROSSWALK_FILE)
+    return path if store.isfile(path) else None
 
 
 def _find_subdivisions(boundaries_dir: str,
                        crosswalk_path: str | None = None) -> str | None:
-    """The optional town level Market file: in the boundaries directory, or
+    """The optional town level Market file: at the boundary location, or
     else beside an explicitly supplied crosswalk file."""
-    path = os.path.join(boundaries_dir, SUBDIVISIONS_FILE)
-    if os.path.isfile(path):
+    path = store.join(boundaries_dir, SUBDIVISIONS_FILE)
+    if store.isfile(path):
         return path
     if crosswalk_path:
-        beside = os.path.join(os.path.dirname(os.path.abspath(crosswalk_path)),
-                              SUBDIVISIONS_FILE)
-        if os.path.isfile(beside):
+        beside = store.join(store.dirname(crosswalk_path), SUBDIVISIONS_FILE)
+        if store.isfile(beside):
             return beside
     return None
 
@@ -129,8 +134,7 @@ def load_market_subdivisions(boundaries_dir: str,
     path = _find_subdivisions(boundaries_dir, crosswalk_path)
     if path is None:
         return {}
-    with open(path) as f:
-        doc = json.load(f)
+    doc = store.load_json(path)
     out: dict[str, list[tuple]] = defaultdict(list)
     for feat in doc.get("features", []):
         p = feat.get("properties") or {}
@@ -146,7 +150,7 @@ def load_crosswalk(boundaries_dir: str,
     """Load county FIPS -> {market_code, market_name} from the user supplied
     crosswalk. {} when none was supplied (see find_crosswalk).
 
-    Source file: county_market_crosswalk.csv in boundaries_dir, or the file
+    Source file: county_market_crosswalk.csv at boundaries_dir, or the file
     named by crosswalk_path. Required columns: fips, market_code, market_name.
     Other columns (county, st, zipcode) are ignored. The file may be at county
     grain (one row per county) or at zip grain (several rows per county); the
@@ -166,7 +170,7 @@ def load_crosswalk(boundaries_dir: str,
         split_counties = set(load_market_subdivisions(boundaries_dir, crosswalk_path))
     out: dict[str, dict] = {}
     conflicts: dict[str, set] = defaultdict(set)
-    with open(path, newline="", encoding="utf-8-sig") as f:
+    with store.open_text(path, newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         missing = [c for c in ("fips", "market_code", "market_name")
                    if c not in (reader.fieldnames or [])]
@@ -238,15 +242,15 @@ def resolve_market(county_code: str | None, lon: float, lat: float,
 
 
 def load_boundaries(boundaries_dir: str, include_places: bool = True) -> dict:
-    """Load Census cartographic boundary shapefiles (already downloaded)."""
-    import geopandas as gpd
-
+    """Load the Census cartographic boundary shapefiles from the boundary
+    location (an S3 layer is streamed and kept for the process, see
+    boundary_store)."""
     def shp(sub):
-        return os.path.join(boundaries_dir, sub, sub + ".shp")
+        return store.join(boundaries_dir, sub, sub + ".shp")
 
-    states = gpd.read_file(shp("cb_2024_us_state_500k"))
-    counties = gpd.read_file(shp("cb_2024_us_county_500k"))
-    zctas = gpd.read_file(shp("cb_2020_us_zcta520_500k"))
+    states = store.read_file(shp("cb_2024_us_state_500k"))
+    counties = store.read_file(shp("cb_2024_us_county_500k"))
+    zctas = store.read_file(shp("cb_2020_us_zcta520_500k"))
     out = {
         "states": states[["STATEFP", "STUSPS", "NAME", "geometry"]],
         "counties": counties[["STATEFP", "GEOID", "NAME", "geometry"]],
@@ -254,8 +258,8 @@ def load_boundaries(boundaries_dir: str, include_places: bool = True) -> dict:
     }
     if include_places:
         places_path = shp("cb_2024_us_place_500k")
-        if os.path.exists(places_path):
-            places = gpd.read_file(places_path)
+        if store.exists(places_path):
+            places = store.read_file(places_path)
             out["places"] = places[["NAME", "geometry"]]
     return out
 
@@ -342,10 +346,8 @@ def load_market_directory(geojson_dir: str) -> dict[str, dict]:
     the US state whose polygon CONTAINS the Market centroid (ray cast against
     states.geojson), or None when the centroid lands in no state polygon.
     """
-    with open(os.path.join(geojson_dir, "markets.geojson")) as f:
-        markets = json.load(f)
-    with open(os.path.join(geojson_dir, "states.geojson")) as f:
-        states = json.load(f)
+    markets = store.load_json(store.join(geojson_dir, "markets.geojson"))
+    states = store.load_json(store.join(geojson_dir, "states.geojson"))
     state_feats = [
         (sf["properties"].get("code"), sf["geometry"]) for sf in states["features"]
     ]
@@ -370,8 +372,7 @@ def load_market_directory(geojson_dir: str) -> dict[str, dict]:
 def load_state_features(geojson_dir: str) -> list[tuple[str, dict]]:
     """[(state_code, geometry), ...] from the shipped states.geojson, for the
     pure-Python point in state test (no geopandas)."""
-    with open(os.path.join(geojson_dir, "states.geojson")) as f:
-        states = json.load(f)
+    states = store.load_json(store.join(geojson_dir, "states.geojson"))
     return [
         (sf["properties"].get("code"), sf["geometry"])
         for sf in states["features"]
@@ -445,18 +446,18 @@ CA_MARKET_REFERENCE_FILE = "canada_market_reference.csv"
 def load_canada_market_reference(boundaries_dir: str) -> dict[str, dict]:
     """{cmaCode: {name, provinces, primary}} from canada_market_reference.csv.
 
-    Read from boundaries_dir when it holds the file (a test fixture, a
-    deployed package), else from the shipped reference/ copy. cmaCode is the three digit
+    Read from the boundary location when it holds the file (a test fixture,
+    a deployed package), else from the shipped reference/ copy. cmaCode is the three digit
     CMAUID text ("001", "505"). {} when neither copy exists, in which case
     the enricher falls back to the layer's own name with the suffix removed
     and leaves the two province columns null."""
-    path = os.path.join(boundaries_dir, CA_MARKET_REFERENCE_FILE)
-    if not os.path.exists(path):
+    path = store.join(boundaries_dir, CA_MARKET_REFERENCE_FILE)
+    if not store.exists(path):
         path = os.path.join(REFERENCE_DIR, CA_MARKET_REFERENCE_FILE)
-    if not os.path.exists(path):
+    if not store.exists(path):
         return {}
     out: dict[str, dict] = {}
-    with open(path, newline="", encoding="utf-8") as f:
+    with store.open_text(path, newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             code = str(row["cmaCode"]).strip().zfill(3)
             out[code] = {"name": row["cmaName"].strip(),
@@ -511,13 +512,13 @@ def repair_geometries(geoms):
 
 def canada_layer_path(boundaries_dir: str, name: str) -> str:
     """<boundaries_dir>/<name>/<name>.shp, the same layout as the US layers."""
-    return os.path.join(boundaries_dir, name, name + ".shp")
+    return store.join(boundaries_dir, name, name + ".shp")
 
 
 def missing_canada_layers(boundaries_dir: str) -> list[str]:
     """Names of the five Canada layers absent from boundaries_dir."""
     return [n for n in CA_LAYERS
-            if not os.path.exists(canada_layer_path(boundaries_dir, n))]
+            if not store.exists(canada_layer_path(boundaries_dir, n))]
 
 
 def market_key(country: str | None, market_code: str | None) -> tuple:
@@ -548,7 +549,8 @@ def load_canada_layers(boundaries_dir: str, points_lonlat=None) -> dict:
     layers (geopandas). points_lonlat ([(lon, lat), ...]) restricts reading to
     features whose envelope meets the bounding box of those points, taken in
     the layer's own CRS, which only drops features none of the points can
-    intersect."""
+    intersect (on S3 the filter is applied to the layer kept in memory, see
+    boundary_store.read_file)."""
     import geopandas as gpd
 
     out = {}
@@ -557,16 +559,15 @@ def load_canada_layers(boundaries_dir: str, points_lonlat=None) -> dict:
         kwargs = {}
         if points_lonlat:
             try:
-                import pyogrio
                 from shapely.geometry import Point
-                crs = pyogrio.read_info(path)["crs"]
+                crs = store.layer_crs(path)
                 pts = gpd.GeoSeries([Point(x, y) for x, y in points_lonlat],
                                     crs="EPSG:4326").to_crs(crs)
                 minx, miny, maxx, maxy = pts.total_bounds
                 kwargs["bbox"] = (minx - 1, miny - 1, maxx + 1, maxy + 1)
             except Exception:
                 kwargs = {}
-        gdf = gpd.read_file(path, **kwargs)
+        gdf = store.read_file(path, **kwargs)
         for col in fields:
             if col not in gdf.columns:
                 gdf[col] = None
@@ -581,11 +582,10 @@ def load_canada_layers(boundaries_dir: str, points_lonlat=None) -> dict:
 def load_ca_province_features(boundaries_dir: str) -> list[tuple] | None:
     """[(code, uid, name, geometry), ...] from ca_provinces.geojson for the
     pure-Python fallback, sorted by PRUID, or None when the file is absent."""
-    path = os.path.join(boundaries_dir, CA_PROVINCES_FILE)
-    if not os.path.exists(path):
+    path = store.join(boundaries_dir, CA_PROVINCES_FILE)
+    if not store.exists(path):
         return None
-    with open(path) as f:
-        doc = json.load(f)
+    doc = store.load_json(path)
     feats = []
     for feat in doc.get("features", []):
         p = feat.get("properties") or {}

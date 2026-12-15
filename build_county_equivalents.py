@@ -39,9 +39,10 @@ and the public Census files: the cb_2024 counties.geojson
 built by build_boundaries.py, cb_2024_09_cousub_500k and cb_2021_09_cousub_500k
 (Census cartographic boundary towns for Connecticut), and
 tab20_zcta520_cousub20_natl.txt (Census 2020 ZCTA to county subdivision
-relationship file).
+relationship file). Each input is an s3:// URI or a local path, read through
+boundary_store.py (S3 objects are read into memory, never copied to disk).
 
-Outputs under --output-dir:
+Outputs under --output-dir, a local directory the caller names:
   county_market_crosswalk.csv        the corrected crosswalk (original rows
                                      unchanged, successor rows appended)
   county_market_subdivisions.geojson towns of every split county-equivalent,
@@ -57,10 +58,11 @@ import argparse
 import csv
 import json
 import os
-import shutil
 import struct
 import sys
 from collections import Counter, defaultdict
+
+import boundary_store as store
 
 # Census-documented predecessors of every non-Connecticut county-equivalent
 # the crosswalk lacks (successor GEOID -> predecessor GEOIDs).
@@ -81,8 +83,8 @@ FIELDS = ["fips", "county", "st", "market_code", "market_name", "zipcode"]
 
 
 def read_dbf(path: str) -> list[dict]:
-    with open(path, "rb") as f:
-        data = f.read()
+    """Rows of a dBase file (local path or s3:// URI, read into memory)."""
+    data = store.read_bytes(path)
     nrec = struct.unpack("<I", data[4:8])[0]
     hlen, rlen = struct.unpack("<HH", data[8:12])
     fields, pos = [], 32
@@ -109,9 +111,9 @@ def _signed_area(ring: list) -> float:
 
 def read_shp_polygons(path: str) -> list[dict]:
     """GeoJSON MultiPolygon geometry per record of a polygon shapefile
-    (outer rings clockwise, holes counter-clockwise, per the ESRI spec)."""
-    with open(path, "rb") as f:
-        data = f.read()
+    (outer rings clockwise, holes counter-clockwise, per the ESRI spec).
+    path is a local path or an s3:// URI, read into memory."""
+    data = store.read_bytes(path)
     pos, geoms = 100, []
     while pos < len(data):
         clen = struct.unpack(">i", data[pos + 4:pos + 8])[0] * 2
@@ -149,7 +151,7 @@ def load_towns(shp_base: str) -> list[dict]:
 def zcta_to_cousub(rel_path: str) -> dict[str, str]:
     """ZCTA -> 2020 county subdivision GEOID with the largest land share."""
     best: dict[str, tuple[int, str]] = {}
-    with open(rel_path, encoding="utf-8-sig") as f:
+    with store.open_text(rel_path, encoding="utf-8-sig") as f:
         for row in csv.DictReader(f, delimiter="|"):
             z, cs = row["GEOID_ZCTA5_20"], row["GEOID_COUSUB_20"]
             if not z or not cs:
@@ -173,17 +175,19 @@ def main(argv=None) -> int:
                          "it into --output-dir, making it a complete pure-Python "
                          "boundaries directory")
     args = ap.parse_args(argv)
+    if store.is_s3(args.output_dir):
+        ap.error("--output-dir must be a local directory; outputs are never "
+                 "written to S3")
     os.makedirs(args.output_dir, exist_ok=True)
 
-    with open(args.crosswalk, newline="") as f:
+    with store.open_text(args.crosswalk, newline="") as f:
         cw_rows = list(csv.DictReader(f))
     by_county: dict[str, list[dict]] = defaultdict(list)
     for r in cw_rows:
         by_county[r["fips"].strip().zfill(5)].append(r)
 
-    with open(args.counties_geojson) as f:
-        polys = {ft["properties"]["code"]: ft["properties"]["name"]
-                 for ft in json.load(f)["features"]}
+    polys = {ft["properties"]["code"]: ft["properties"]["name"]
+             for ft in store.load_json(args.counties_geojson)["features"]}
     missing = sorted(c for c in polys if c not in by_county)
     territories = [c for c in missing if c[:2] in TERRITORY_STATEFP]
     targets = [c for c in missing if c[:2] not in TERRITORY_STATEFP]
@@ -298,12 +302,14 @@ def main(argv=None) -> int:
         w.writerows({k: r.get(k, "") for k in cols} for r in report)
 
     if args.copy_geometry:
-        src_dir = os.path.dirname(os.path.abspath(args.counties_geojson))
+        src_dir = store.dirname(args.counties_geojson)
         for name, src in (("counties.geojson", args.counties_geojson),
-                          ("states.geojson", os.path.join(src_dir, "states.geojson"))):
+                          ("states.geojson", store.join(src_dir, "states.geojson"))):
             dst = os.path.join(args.output_dir, name)
-            if os.path.abspath(src) != os.path.abspath(dst):
-                shutil.copyfile(src, dst)
+            if store.is_s3(src) or os.path.abspath(src) != os.path.abspath(dst):
+                data = store.read_bytes(src)
+                with open(dst, "wb") as f:
+                    f.write(data)
 
     print(f"missing GEOIDs: {len(missing)} ({len(targets)} assigned, "
           f"{len(territories)} territories without a Market)")

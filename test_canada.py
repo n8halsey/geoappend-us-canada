@@ -8,11 +8,10 @@
   water to OUTSIDE_US, US precedence, and mixed US and Canada input order.
 * Real-data tests resolve real Canadian and border points against the US
   Census shapefiles and the five Statistics Canada 2021 layers built by
-  build_canada_boundaries.py. They read GEOAPPEND_BOUNDARIES_DIR (or
-  ./boundaries); when that directory lacks a Canada layer and
-  GEOAPPEND_CANADA_TEST_DIR names a build_canada_boundaries.py output, the
-  two are combined through symlinks in a temp directory. Otherwise they skip
-  with the reason.
+  build_canada_boundaries.py, all read in place from the configured boundary
+  location (boundary_store.default_base(): base_uri in geoappend.ini unless
+  GEOAPPEND_BOUNDARIES_URI overrides it). They skip with the reason when
+  geopandas is absent or the location lacks a layer or cannot be reached.
 """
 
 from __future__ import annotations
@@ -25,6 +24,7 @@ import os
 import tempfile
 import unittest
 
+import boundary_store as store
 import geolib
 import geo_enricher
 import test_geo_enricher as tge
@@ -647,36 +647,21 @@ class CountryConditionalColumnsTest(unittest.TestCase):
 # Real data.
 # ---------------------------------------------------------------------------
 
-US_SHP = os.path.join("cb_2024_us_county_500k", "cb_2024_us_county_500k.shp")
-
-
 def _real_dir():
-    """(directory, None) when a directory with the US shapefiles and all five
-    Canada layers is available, else (None, reason)."""
-    base = None
-    for d in (os.environ.get("GEOAPPEND_BOUNDARIES_DIR", ""),
-              os.path.join(HERE, "boundaries")):
-        if d and os.path.exists(os.path.join(d, US_SHP)):
-            base = d
-            break
+    """(location, None) when the configured boundary location holds the US
+    shapefiles and all five Canada layers, else (None, reason)."""
+    base, reason = store.configured()
     if base is None:
-        return None, ("no cb_2024_us_county_500k shapefile under "
-                      "GEOAPPEND_BOUNDARIES_DIR or ./boundaries")
+        return None, reason
+    reason = store.check(store.join(
+        base, "cb_2024_us_county_500k", "cb_2024_us_county_500k.shp"))
+    if reason:
+        return None, reason
     missing = geolib.missing_canada_layers(base)
-    if not missing:
-        return base, None
-    extra = os.environ.get("GEOAPPEND_CANADA_TEST_DIR", "")
-    if extra and not geolib.missing_canada_layers(extra):
-        combo = tempfile.mkdtemp(prefix="geoappend_ca_")
-        for src in (base, extra):
-            for entry in sorted(os.listdir(src)):
-                dst = os.path.join(combo, entry)
-                if not os.path.exists(dst):
-                    os.symlink(os.path.join(src, entry), dst)
-        return combo, None
-    return None, (f"Canada layers {missing} absent from {base} (build them with "
-                  f"build_canada_boundaries.py, or set GEOAPPEND_CANADA_TEST_DIR "
-                  f"to a built directory)")
+    if missing:
+        return None, (f"Canada layers {missing} absent from {base} (build them "
+                      f"with build_canada_boundaries.py)")
+    return base, None
 
 
 REAL_DIR, REAL_SKIP = (None, "geopandas/shapely not importable in this interpreter")
@@ -723,9 +708,18 @@ REAL_US_COUNTY_MARKET = {
 }
 
 
-def _write_real_us_crosswalk() -> str:
-    """Write the synthetic crosswalk for REAL_US to a temp file, return its path."""
-    d = tempfile.mkdtemp()
+# The synthetic crosswalk for REAL_US lives in a temporary directory removed
+# when this module's tests end (tearDownModule) or, failing that, at exit.
+_REAL_US_TMP = tempfile.TemporaryDirectory() if REAL_DIR else None
+
+
+def tearDownModule():
+    if _REAL_US_TMP is not None:
+        _REAL_US_TMP.cleanup()
+
+
+def _write_real_us_crosswalk(d: str) -> str:
+    """Write the synthetic crosswalk for REAL_US into d, return its path."""
     path = os.path.join(d, "us_test_crosswalk.csv")
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
@@ -735,7 +729,8 @@ def _write_real_us_crosswalk() -> str:
     return path
 
 
-REAL_US_CROSSWALK = _write_real_us_crosswalk() if REAL_DIR else None
+REAL_US_CROSSWALK = (_write_real_us_crosswalk(_REAL_US_TMP.name)
+                     if _REAL_US_TMP is not None else None)
 REAL_WATER = [
     ("Lake Erie open water", 42.2000, -81.2000),
     ("Lake Ontario open water", 43.6000, -77.8000),
@@ -980,8 +975,11 @@ class RealRepairedGeometryTest(unittest.TestCase):
     resolves to that feature (or, where repaired features of one layer share
     the point, to the lowest unique id among them)."""
 
-    SOURCE = os.environ.get("GEOAPPEND_CANADA_SOURCE_DIR") or os.path.join(
-        HERE, "boundaries", "statcan_source")
+    # The Statistics Canada source shapefiles: GEOAPPEND_CANADA_SOURCE_DIR (a
+    # local directory or an s3:// URI), else statcan_source at the boundary
+    # location.
+    SOURCE = (os.environ.get("GEOAPPEND_CANADA_SOURCE_DIR")
+              or (store.join(REAL_DIR, "statcan_source") if REAL_DIR else ""))
 
     def test_points_inside_repaired_polygons(self):
         import geopandas as gpd
@@ -990,15 +988,17 @@ class RealRepairedGeometryTest(unittest.TestCase):
         checked = {}
         for name in ("lcd_000b21a_e", "lcsd000b21a_e", "lfsa000b21a_e",
                      "lcma000b21a_e"):
-            path = bcb.find_source(self.SOURCE, name) if os.path.isdir(
+            path = bcb.find_source(self.SOURCE, name) if store.isdir(
                 self.SOURCE) else None
             if not path:
                 self.skipTest(f"Statistics Canada source {name}.shp not under "
                               f"{self.SOURCE} (set GEOAPPEND_CANADA_SOURCE_DIR)")
             fields, uid = geolib.CA_LAYERS[name]
-            src = gpd.read_file(path)
+            # The source is read once here and not kept in memory.
+            src = store.read_file(path, cache=False)
             bad = set(src.loc[~src.is_valid, uid].astype(str))
-            built = gpd.read_file(geolib.canada_layer_path(REAL_DIR, name))
+            del src
+            built = store.read_file(geolib.canada_layer_path(REAL_DIR, name))
             built[uid] = built[uid].astype(str)
             self.assertTrue(built.is_valid.all(), f"{name} has invalid geometry")
             target = built[built[uid].isin(bad)]

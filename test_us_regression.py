@@ -21,10 +21,12 @@ any row.
 * Synthetic: the two square fixture from test_geo_enricher, on the pure-Python
   backend and, when geopandas is importable, on the geopandas backend. Always
   runs (geopandas half skips without geopandas).
-* Real: US Census shapefiles from GEOAPPEND_BOUNDARIES_DIR or ./boundaries,
-  geopandas backend, with no Market crosswalk supplied (the golden Market
-  columns are blank). Skipped with a stated reason when the shapefiles are
-  absent or that directory holds its own county_market_crosswalk.csv.
+* Real: US Census shapefiles at the configured boundary location
+  (boundary_store.default_base(): base_uri in geoappend.ini unless
+  GEOAPPEND_BOUNDARIES_URI overrides it), geopandas backend, with no Market
+  crosswalk supplied (the golden Market columns are blank). Skipped with a
+  stated reason when the location cannot be reached, the shapefiles are
+  absent, or the location holds its own county_market_crosswalk.csv.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ import sys
 import tempfile
 import unittest
 
+import boundary_store as store
 import geo_enricher
 import geolib
 import test_geo_enricher as tge
@@ -47,15 +50,26 @@ REAL_POINTS = os.path.join(FIX, "us_regression_real_points.csv")
 BASE_FIELDS = list(geo_enricher.GEO_FIELDS)
 
 
+REAL_SKIP: str | None = None
+
+
 def _real_dir() -> str | None:
-    for d in (os.environ.get("GEOAPPEND_BOUNDARIES_DIR", ""),
-              os.path.join(HERE, "boundaries")):
-        if d and os.path.exists(os.path.join(
-                d, "cb_2024_us_county_500k", "cb_2024_us_county_500k.shp")):
-            if os.path.exists(os.path.join(d, geolib.CROSSWALK_FILE)):
-                continue  # the golden files pin blank Market columns
-            return d
-    return None
+    """The configured boundary location when it holds the cb_2024 county
+    shapefile and no crosswalk of its own, else None (with the reason in
+    REAL_SKIP)."""
+    global REAL_SKIP
+    base, REAL_SKIP = store.configured()
+    if base is None:
+        return None
+    REAL_SKIP = store.check(store.join(
+        base, "cb_2024_us_county_500k", "cb_2024_us_county_500k.shp"))
+    if REAL_SKIP:
+        return None
+    if store.isfile(store.join(base, geolib.CROSSWALK_FILE)):
+        # the golden files pin blank Market columns
+        REAL_SKIP = f"{base} holds its own {geolib.CROSSWALK_FILE}"
+        return None
+    return base
 
 
 def _csv_to_json(src: str, dst: str) -> None:
@@ -128,9 +142,7 @@ class USRegressionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             bdir = _boundaries_for(kind, pure, work)
             if bdir is None:
-                self.skipTest("no cb_2024_us_county_500k shapefile under "
-                              "GEOAPPEND_BOUNDARIES_DIR or ./boundaries, or that "
-                              "directory holds a county_market_crosswalk.csv")
+                self.skipTest(f"real US boundaries unavailable: {REAL_SKIP}")
             got, ca_values = _run(points, bdir, fmt, pure, work)
         with open(os.path.join(FIX, golden), "rb") as f:
             want = f.read()

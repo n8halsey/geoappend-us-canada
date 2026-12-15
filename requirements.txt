@@ -8,5 +8,9 @@ shapely>=2.0
 pyogrio>=0.7
 pandas>=2.0
 pyproj>=3.6
+# boto3 reads an s3:// boundary location (boundary_store.py). It is imported
+# only when such a location is read, so a local boundary folder works without
+# it.
+boto3>=1.28
 # tests
 pytest>=7

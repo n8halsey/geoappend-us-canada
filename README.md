@@ -110,7 +110,7 @@ columns `market_code` and `market_name` carry the CMA or census agglomeration co
 and name (repeating `ca_cma_code` and `ca_cma_name`), or null when the point
 lies outside every CMA and census agglomeration, which is normal for most of
 Canada's land area. The Market name is the one `reference/canada_market_reference.csv`
-holds for that code (read from the boundaries directory first when it holds
+holds for that code (read from the boundary location first when it holds
 its own copy, the same rule as the US crosswalk), so it never carries the
 layer's bilingual province part suffix, and a CMA that spans two provinces
 (Ottawa - Gatineau, 505) gets one Market name and the same province list
@@ -154,7 +154,7 @@ repository contains private, client, or personal data.
 The enricher selects its backend automatically:
 
 - When `geopandas` and `shapely` are installed and the Census shapefiles are
-  present under the boundaries directory, it uses a vectorized geopandas
+  present at the boundary location, it uses a vectorized geopandas
   spatial join. This is the full fidelity path (it resolves zip and city in
   addition to country, state, county, and Market) and scales to one hundred
   thousand rows and beyond.
@@ -165,7 +165,7 @@ The enricher selects its backend automatically:
   shapefile path. You can force the fallback with `--pure-python`.
 
 Canada follows the same split. On the geopandas backend, with the five
-Statistics Canada layers in the boundaries directory, a Canadian point gets
+Statistics Canada layers at the boundary location, a Canadian point gets
 every Canada column. In the pure-Python fallback (or when a Canada layer is
 missing) a Canadian point still gets `country = CA` and its province from the
 simplified `ca_provinces.geojson`, the finer Canada columns and the Market
@@ -177,8 +177,28 @@ tested against Canada.
 
 ## Usage
 
+### Boundary location
+
+The boundary files are read from one boundary location, a local directory or
+an `s3://` URI. It is set by `base_uri` in `geoappend.ini` at the repository
+root, which defaults to `boundaries`, the `./boundaries` directory beside the
+code. The environment variable `GEOAPPEND_BOUNDARIES_URI` overrides it, and
+`--boundaries-dir` on `geo_enricher.py` and `build_boundaries.py` overrides
+both. `boundary_store.py` is the module that resolves and reads the location.
+
+An `s3://` location is read in place: shapefiles are opened through GDAL's
+`/vsis3/` virtual file system and the small files are fetched with boto3 into
+memory, so nothing is copied to disk. Credentials come from the standard AWS
+chain (for example `AWS_PROFILE`), and `region` in `geoappend.ini` names the
+bucket's region when the AWS configuration does not. boto3 is imported only
+when an `s3://` location is read.
+
+### Building the boundary files
+
 Build the boundaries once (public data, see build_boundaries.py for the exact
-source files it expects):
+source files it expects). The build scripts read their sources from a local
+directory or an `s3://` URI and write only to the local `--output-dir` you
+name:
 
 ```
 python build_boundaries.py --boundaries-dir <raw-census-dir> \
@@ -191,14 +211,14 @@ The second command (or `--canada-source-dir <raw-statcan-dir>` on the first)
 writes the five Canada layers (`lpr_000b21a_e`, `lcd_000b21a_e`,
 `lcsd000b21a_e`, `lfsa000b21a_e`, `lcma000b21a_e`, each as
 `<name>/<name>.shp`) and `ca_provinces.geojson` into the same boundaries
-directory as the US files. Canada is read from the same directory that
-`--boundaries-dir` or `GEOAPPEND_BOUNDARIES_DIR` names.
+directory as the US files. Canada is read from the same boundary location as
+the US.
 
 ### Reference data (`reference/`)
 
 US Market definitions belong to their publisher, so this repository does not
 include a county to Market file. Supply your own as
-`county_market_crosswalk.csv` in the boundaries directory, or with
+`county_market_crosswalk.csv` at the boundary location, or with
 `--market-crosswalk <path>`, and the Market columns fill. Without one, every
 other column still fills and the two Market columns stay blank for US rows.
 
@@ -228,6 +248,9 @@ python geo_enricher.py --input sample-inputs/advertising_screens_demo.csv \
     --boundaries-dir ./boundaries
 ```
 
+With no `--boundaries-dir` the enricher reads the configured boundary
+location.
+
 The output defaults to the input name with `_geo_enriched` inserted before the
 extension. Pass `--output <path>` to choose your own, and `--pure-python` to
 force the lightweight backend.
@@ -252,34 +275,42 @@ every Canada rule (country CA, each Canada column, CMA versus census
 agglomeration versus outside, the 602 Market collision, the fallback warning
 and its row count, water to OUTSIDE_US, US precedence on the border, and mixed
 US and Canadian input order). Its real-data tests resolve real Canadian and
-border points and run when the boundaries directory holds the US shapefiles
-and the five Canada layers (or `GEOAPPEND_CANADA_TEST_DIR` names a
-`build_canada_boundaries.py` output to combine with it); otherwise they skip,
-saying which layer is missing. `test_us_regression.py` compares the US output
+border points and run when the boundary location holds the US shapefiles
+and the five Canada layers; otherwise they skip, saying which layer is missing
+or why the location could not be reached. `test_us_regression.py` compares the US output
 for fixed point sets against stored golden files, byte for byte. The golden files of the real boundary set have
-blank Market columns, so that test skips when the boundaries directory holds its
+blank Market columns, so that test skips when the boundary location holds its
 own `county_market_crosswalk.csv`.
+
+Every real-data test reads the configured boundary location (`geoappend.ini`,
+or `GEOAPPEND_BOUNDARIES_URI`) in place. For an `s3://` location, run the suite
+with AWS credentials that can read it. A real-data test skips, saying why, when
+geopandas is missing or the location cannot be reached or lacks the files the
+test needs.
 
 `test_reference_data.py` fails if `reference/` or `reference/MANIFEST.md` is
 missing, if a file's SHA-256 differs from the manifest, or if the loader does not
 read the synthetic example crosswalk, an explicit crosswalk path, or the case of
 no crosswalk at all. `test_canada_market_reference.py` checks that
 `reference/canada_market_reference.csv` holds one row per Canadian Market, with
-its province list and primary province. With geopandas installed and the
-real Census shapefiles under `./boundaries` (or `GEOAPPEND_BOUNDARIES_DIR`),
-`test_county_equivalents.py` also resolves real points through the geopandas
-path, using a small synthetic crosswalk that the test writes itself; set
-`GEOAPPEND_BOUNDARIES_DIR`
-to a directory built by `build_boundaries.py` as well to run the pure-Python
-real-data tests (otherwise they skip, saying so). The synthetic-fixture tests
-need no downloads.
+its province list and primary province; its check against the Statistics
+Canada source reads the files from `GEOAPPEND_CANADA_SOURCE_DIR` (a local
+directory or an `s3://` URI), else from `statcan_source` at the boundary
+location. With geopandas installed and the real Census shapefiles at the
+boundary location, `test_county_equivalents.py` also resolves real points
+through the geopandas path, using a small synthetic crosswalk that the test
+writes itself, and runs `build_boundaries.py` against the boundary location
+into a temporary directory that is deleted when the test ends. When the
+location also holds the GeoJSONs `build_boundaries.py` writes, it runs the
+pure-Python real-data tests (otherwise they skip, saying so). The
+synthetic-fixture tests need no downloads.
 
 The enricher tests build a tiny synthetic boundary fixture in a temp directory, so they
 run with no downloads and exercise the pure-Python backend even when geopandas
 is not installed. They cover column detection, full geographic assignment,
 preservation of all original columns plus appended geographic columns, CSV and
 JSON round trips, missing coordinate handling, and the optional Market
-crosswalk (supplied in the boundaries directory, by path, or not at all).
+crosswalk (supplied at the boundary location, by path, or not at all).
 
 ## License
 

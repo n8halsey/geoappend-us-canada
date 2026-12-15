@@ -2,10 +2,12 @@
 """Build the Canada boundary layers geoappend loads, from Statistics Canada.
 
 Consumes the PUBLIC Statistics Canada 2021 Census cartographic boundary
-shapefiles (Statistics Canada Open Licence), which you place under
---source-dir (directly, or one directory level down, e.g. the unzipped
-download folders), and writes the files geo_enricher.py reads from its
-boundaries directory, alongside the US files:
+shapefiles (Statistics Canada Open Licence) from --source-dir, an s3:// URI or
+a local directory (the files sit directly under it, or one level down, for
+example the unzipped download folders), read in place through
+boundary_store.py. It writes the files geo_enricher.py reads from its boundary
+location, alongside the US files, to --output-dir, a local directory the
+caller names:
 
   <output-dir>/lpr_000b21a_e/lpr_000b21a_e.shp   provinces and territories
                                                  (PRUID, PRENAME, PRFNAME)
@@ -38,8 +40,9 @@ Geometry stays in the source CRS (Statistics Canada Lambert, EPSG:3347) at
 full resolution unless --simplify-m is given.
 
 Usage:
-  python build_canada_boundaries.py --source-dir <statcan-download-dir> \
-      --output-dir ./boundaries [--simplify-m 0] [--tolerance 0.01]
+  python build_canada_boundaries.py \
+      --source-dir <statcan-download-dir or s3://bucket/prefix> \
+      --output-dir <local output dir> [--simplify-m 0] [--tolerance 0.01]
 """
 
 from __future__ import annotations
@@ -48,28 +51,29 @@ import argparse
 import os
 import sys
 
+import boundary_store as store
 import geolib
 
 SOURCE_NAMES = list(geolib.CA_LAYERS)
 
 
 def find_source(source_dir: str, name: str) -> str | None:
-    """<source_dir>/<name>.shp, or <source_dir>/<any>/<name>.shp."""
-    direct = os.path.join(source_dir, name + ".shp")
-    if os.path.exists(direct):
+    """<source_dir>/<name>.shp, or <source_dir>/<any>/<name>.shp. source_dir
+    is an s3:// URI or a local directory."""
+    direct = store.join(source_dir, name + ".shp")
+    if store.exists(direct):
         return direct
-    for sub in sorted(os.listdir(source_dir)):
-        p = os.path.join(source_dir, sub, name + ".shp")
-        if os.path.exists(p):
+    for sub in store.listdir(source_dir):
+        p = store.join(source_dir, sub, name + ".shp")
+        if store.exists(p):
             return p
     return None
 
 
 def _read_layer(path: str, name: str):
-    import geopandas as gpd
-
     fields, _uid = geolib.CA_LAYERS[name]
-    gdf = gpd.read_file(path)
+    # A one off read of a large source layer: streamed, not kept in memory.
+    gdf = store.read_file(path, cache=False)
     missing = [f for f in fields if f not in gdf.columns]
     if missing:
         raise ValueError(f"{path} lacks the Statistics Canada fields {missing}; "
@@ -129,6 +133,9 @@ def build(source_dir: str, output_dir: str, simplify_m: float = 0.0,
           tolerance: float = 0.01) -> None:
     from build_boundaries import write_simplified
 
+    if store.is_s3(output_dir):
+        raise ValueError("output_dir must be a local directory; outputs are "
+                         "never written to S3")
     os.makedirs(output_dir, exist_ok=True)
     paths = {n: find_source(source_dir, n) for n in SOURCE_NAMES}
     required = [n for n in SOURCE_NAMES if n != "lpr_000b21a_e"]
@@ -174,10 +181,10 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--source-dir", required=True,
-                    help="directory holding the Statistics Canada 2021 "
-                         "cartographic boundary shapefiles")
+                    help="s3:// URI or local directory holding the Statistics "
+                         "Canada 2021 cartographic boundary shapefiles")
     ap.add_argument("--output-dir", required=True,
-                    help="boundaries directory geo_enricher.py reads")
+                    help="local directory the built layers are written to")
     ap.add_argument("--simplify-m", type=float, default=0.0,
                     help="optional simplify tolerance in metres for the five "
                          "layers (default 0, full resolution)")

@@ -13,7 +13,8 @@ province (the one holding the larger land area).
 Always run: the file exists, matches its SHA-256 and size in MANIFEST.md, has
 the documented header, unique codes, no part suffix in any name, and a
 provinces list that is well formed with the primary province in it.
-Run when the Statistics Canada source copy is present (needs geopandas): 156 parts collapse
+Run when the Statistics Canada source files can be reached, locally or at an
+s3:// URI read in place through boundary_store (needs geopandas): 156 parts collapse
 to the expected row count, every Market lists exactly the provinces its parts
 fall in, CMAUIDs 330, 502, 505 and 840 each list both provinces, and the
 primary province is the one with the larger land area.
@@ -27,8 +28,10 @@ import os
 import re
 import unittest
 
+import boundary_store as store
+
 try:  # geopandas is only needed to read the CMA layer's attribute table
-    import geopandas as gpd
+    import geopandas  # noqa: F401
     HAS_GP = True
 except Exception:  # pragma: no cover - environment without geopandas
     HAS_GP = False
@@ -36,15 +39,38 @@ except Exception:  # pragma: no cover - environment without geopandas
 HERE = os.path.dirname(os.path.abspath(__file__))
 REF = os.path.join(HERE, "reference", "canada_market_reference.csv")
 MANIFEST = os.path.join(HERE, "reference", "MANIFEST.md")
-# Where the Statistics Canada source files are looked for: the directory named
-# by GEOAPPEND_CANADA_SOURCE_DIR, else ./boundaries/statcan_source. It holds the
-# lcma000b21a_e shapefile and the province and territory code translation table
-# (columns "SGC Code" and "Alpha Code").
-SRC_DIR = os.environ.get("GEOAPPEND_CANADA_SOURCE_DIR") or os.path.join(
-    HERE, "boundaries", "statcan_source")
-CMA_SHP = os.path.join(SRC_DIR, "lcma000b21a_e.shp")
-TRANSLATION = os.path.join(
-    SRC_DIR, "canada-province-territory-standard-code-translation-table.csv")
+# Where the Statistics Canada source files are looked for: the directory or
+# s3:// URI named by GEOAPPEND_CANADA_SOURCE_DIR, else statcan_source at the
+# configured boundary location. It holds the lcma000b21a_e shapefile and the
+# province and territory code translation table (columns "SGC Code" and
+# "Alpha Code"), each directly under it or one directory level down.
+CMA_NAME = "lcma000b21a_e.shp"
+TRANSLATION_NAME = "canada-province-territory-standard-code-translation-table.csv"
+
+
+def _source_dir() -> tuple[str | None, str | None]:
+    """(source directory, None), or (None, reason) when none is configured."""
+    env = os.environ.get("GEOAPPEND_CANADA_SOURCE_DIR")
+    if env:
+        return env, None
+    base, reason = store.configured()
+    if base is None:
+        return None, reason
+    return store.join(base, "statcan_source"), None
+
+
+def _find(src: str, name: str) -> str | None:
+    """<src>/<name>, or <src>/<any>/<name>, else None."""
+    direct = store.join(src, name)
+    if store.isfile(direct):
+        return direct
+    if not store.isdir(src):
+        return None
+    for sub in store.listdir(src):
+        p = store.join(src, sub, name)
+        if store.isfile(p):
+            return p
+    return None
 HEADER = ["cmaCode", "cmaName", "cmaType", "cmaTypeCode", "provinceReference",
           "cmaProvincesCoverage", "cmaLandAreaSqKm"]
 PART_SUFFIX = re.compile(r"\((?=[^()]*\b(?:part|partie)\b)[^()]*\)", re.IGNORECASE)
@@ -96,13 +122,32 @@ class CanadaMarketReferenceFileTests(unittest.TestCase):
             self.assertEqual(provs[1:], sorted(provs[1:]), "other provinces follow in alphabetical order")
 
 
-@unittest.skipUnless(HAS_GP and os.path.isfile(CMA_SHP) and os.path.isfile(TRANSLATION),
-                     "Statistics Canada source copy or geopandas not available")
+def _layer_files() -> tuple[str | None, str | None, str | None]:
+    """(CMA shapefile, translation table, None), or (None, None, reason)."""
+    if not HAS_GP:
+        return None, None, "geopandas not importable in this interpreter"
+    src, reason = _source_dir()
+    if src is None:
+        return None, None, reason
+    try:
+        cma, table = _find(src, CMA_NAME), _find(src, TRANSLATION_NAME)
+    except Exception as err:  # credentials, network, access, boto3 missing
+        return None, None, f"{src} is not reachable ({type(err).__name__}: {err})"
+    if cma is None or table is None:
+        return None, None, (f"{CMA_NAME} or {TRANSLATION_NAME} not under {src} "
+                            f"(set GEOAPPEND_CANADA_SOURCE_DIR)")
+    return cma, table, None
+
+
+CMA_SHP, TRANSLATION, LAYER_SKIP = _layer_files()
+
+
+@unittest.skipIf(LAYER_SKIP, f"Statistics Canada source not available: {LAYER_SKIP}")
 class CanadaMarketReferenceAgainstLayerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.parts = gpd.read_file(CMA_SHP, ignore_geometry=True)
-        with open(TRANSLATION, newline="", encoding="utf-8-sig") as f:
+        cls.parts = store.read_file(CMA_SHP, ignore_geometry=True)
+        with store.open_text(TRANSLATION, newline="", encoding="utf-8-sig") as f:
             cls.sgc = {r["SGC Code"]: r["Alpha Code"] for r in csv.DictReader(f)}
         cls.ref = {r["cmaCode"]: r for r in _read_ref()}
 

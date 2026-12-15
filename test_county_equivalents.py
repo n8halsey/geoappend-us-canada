@@ -7,9 +7,9 @@ Two layers:
 
 * Synthetic tests (always run): a tiny fixture with one whole county and one
   county-equivalent split across two Markets by two towns.
-* Real boundary tests (run when GEOAPPEND_BOUNDARIES_DIR, or else
-  ./boundaries, holds the GeoJSONs build_boundaries.py writes, skipped
-  otherwise): known Connecticut and Texas points resolve to the right county
+* Real boundary tests (run against the configured boundary location,
+  boundary_store.default_base(), when it holds the GeoJSONs
+  build_boundaries.py writes, skipped with the reason otherwise): known Connecticut and Texas points resolve to the right county
   and to the SYNTHETIC Market that a crosswalk written by the test assigns
   that county. No real Market code or name is used anywhere in this file.
 """
@@ -22,16 +22,17 @@ import os
 import tempfile
 import unittest
 
+import boundary_store as store
 import geolib
 import geo_enricher
 
-REAL_DIR = os.environ.get("GEOAPPEND_BOUNDARIES_DIR", "")
-if not REAL_DIR:
-    # The same default the other real-data suites use: ./boundaries beside
-    # this file, once build_boundaries.py has written its GeoJSONs into it.
-    _here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "boundaries")
-    if os.path.exists(os.path.join(_here, "states.geojson")):
-        REAL_DIR = _here
+# The configured boundary location (base_uri in geoappend.ini unless
+# GEOAPPEND_BOUNDARIES_URI overrides it), the same one every real-data suite
+# reads.
+REAL_DIR, REAL_GEOJSON_SKIP = store.configured()
+if REAL_DIR:
+    REAL_GEOJSON_SKIP = (store.check(store.join(REAL_DIR, "states.geojson"))
+                         or store.check(store.join(REAL_DIR, "counties.geojson")))
 
 
 def _square(min_lon, min_lat, max_lon, max_lat):
@@ -146,9 +147,9 @@ def write_real_test_crosswalk(d: str) -> str:
     return path
 
 
-@unittest.skipUnless(REAL_DIR and os.path.exists(os.path.join(REAL_DIR, "states.geojson")),
-                     "set GEOAPPEND_BOUNDARIES_DIR to a boundaries directory built by "
-                     "build_boundaries.py (it holds no states.geojson)")
+@unittest.skipIf(REAL_GEOJSON_SKIP,
+                 f"boundary GeoJSONs built by build_boundaries.py not available: "
+                 f"{REAL_GEOJSON_SKIP}")
 class RealBoundaryTests(unittest.TestCase):
     POINTS = [
         # name, lat, lon, expected county GEOID
@@ -185,14 +186,15 @@ class RealBoundaryTests(unittest.TestCase):
                 self.assertEqual(self.out[i]["market_code"], want)
 
 
+REAL_SHP_SKIP = (store.check(store.join(
+    REAL_DIR, "cb_2024_us_county_500k", "cb_2024_us_county_500k.shp"))
+    if REAL_DIR else REAL_GEOJSON_SKIP)
+
+
 def _shapefile_dir():
-    """First candidate boundaries directory holding the real Census shapefiles
-    (GEOAPPEND_BOUNDARIES_DIR, then ./boundaries beside this file), or None."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    for d in (REAL_DIR, os.path.join(here, "boundaries")):
-        if d and geo_enricher._has_shapefiles(d):
-            return d
-    return None
+    """The configured boundary location when it holds the real Census
+    shapefiles, or None (reason in REAL_SHP_SKIP)."""
+    return None if REAL_SHP_SKIP else REAL_DIR
 
 
 try:
@@ -204,8 +206,8 @@ except Exception:
 
 
 @unittest.skipUnless(_HAS_GEOPANDAS and _shapefile_dir(),
-                     "needs geopandas and the real Census shapefiles under "
-                     "GEOAPPEND_BOUNDARIES_DIR or ./boundaries")
+                     "needs geopandas and the real Census shapefiles at the "
+                     f"boundary location ({REAL_SHP_SKIP or 'geopandas missing'})")
 class RealShapefileMarketTests(unittest.TestCase):
     """The full fidelity geopandas path on the real cb_2024 shapefiles, with a
     SYNTHETIC crosswalk written by the test and passed as market_crosswalk."""
@@ -229,6 +231,67 @@ class RealShapefileMarketTests(unittest.TestCase):
                 self.assertEqual(self.out[i]["market_code"], want[0])
                 self.assertEqual(self.out[i]["market_name"],
                                  want[1].title() if want[1] else None)
+
+
+@unittest.skipUnless(_HAS_GEOPANDAS and _shapefile_dir(),
+                     "needs geopandas and the real Census shapefiles at the "
+                     f"boundary location ({REAL_SHP_SKIP or 'geopandas missing'})")
+class RealBuildBoundariesTest(unittest.TestCase):
+    """build_boundaries.py reads its sources in place from the boundary
+    location and writes only to the caller's output directory (here a temp
+    directory removed when the test ends, pass or fail)."""
+
+    def test_build_from_boundary_location_into_temp_dir(self):
+        import contextlib
+        import io
+
+        import build_boundaries
+
+        argv = []
+        # The Market dissolve reads the 2021 county shapefile; with it present
+        # the synthetic crosswalk gives exactly one Market whose county
+        # (48113) is in the 2021 file, the Connecticut planning regions being
+        # absent from it.
+        with_markets = store.exists(store.join(
+            REAL_DIR, "cb_2021_us_county_500k", "cb_2021_us_county_500k.shp"))
+        with tempfile.TemporaryDirectory() as tmp, \
+                tempfile.TemporaryDirectory() as out:
+            if with_markets:
+                argv = ["--market-crosswalk", write_real_test_crosswalk(tmp)]
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = build_boundaries.main(["--output-dir", out] + argv)
+            self.assertEqual(rc, 0)
+            want = ["counties.geojson", "states.geojson"]
+            if with_markets:
+                want.insert(1, "markets.geojson")
+            got = sorted(n for n in os.listdir(out) if n.endswith(".geojson"))
+            self.assertEqual(got, want)
+            docs = {}
+            for name in got:
+                path = os.path.join(out, name)
+                self.assertLessEqual(os.path.getsize(path), build_boundaries.MAX_BYTES)
+                with open(path) as f:
+                    docs[name] = json.load(f)["features"]
+        self.assertGreater(len(docs["counties.geojson"]), 3200)
+        self.assertGreaterEqual(len(docs["states.geojson"]), 50)
+        if with_markets:
+            self.assertEqual([ft["properties"]["code"] for ft in docs["markets.geojson"]],
+                             ["9003"])
+
+
+class BuildOutputLocalTest(unittest.TestCase):
+    """build_boundaries.py refuses an s3:// output directory before it reads
+    anything, so this runs with no boundary location."""
+
+    def test_output_dir_must_be_local(self):
+        import contextlib
+        import io
+
+        import build_boundaries
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                build_boundaries.main(["--output-dir", "s3://example-bucket/out"])
 
 
 if __name__ == "__main__":

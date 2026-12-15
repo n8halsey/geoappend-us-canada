@@ -27,8 +27,9 @@ thirteen entry table `geolib.CA_PROVINCES` keyed by PRUID (10 NL, 11 PE, 12 NS,
 13 NB, 24 QC, 35 ON, 46 MB, 47 SK, 48 AB, 59 BC, 60 YT, 61 NT, 62 NU).
 
 `build_canada_boundaries.py --source-dir <dir> --output-dir <boundaries>`
-finds those shapefiles in the source directory (directly or one directory
-down), checks that each carries the fields above and that the census divisions
+finds those shapefiles in the source directory, a local directory or an
+`s3://` URI read in place through `boundary_store.py` (directly or one
+directory down), checks that each carries the fields above and that the census divisions
 cover all thirteen provinces and territories, keeps only those fields, and
 writes each layer as `<boundaries>/<name>/<name>.shp`. When the province file
 is not in the source, the province layer is made of the census division

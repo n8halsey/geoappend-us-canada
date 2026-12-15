@@ -49,7 +49,7 @@ missing or invalid lat/lon are passed through unchanged with null geography
 and a warning, never a crash.
 
 US Market columns come from a county to Market crosswalk that you supply
-(county_market_crosswalk.csv in the boundaries directory, or the
+(county_market_crosswalk.csv at the boundary location, or the
 --market-crosswalk option; see docs/county-to-market-crosswalk.md). With no
 crosswalk, US rows get every other column, market_code and market_name stay
 blank, and one warning says so.
@@ -61,7 +61,7 @@ stay blank, and one warning states how many rows that affected.
 
 Two assignment backends, selected automatically:
   * geopandas vectorized spatial join when geopandas / shapely are installed
-    and the boundaries directory holds the Census shapefiles. This is the full
+    and the boundary location holds the Census shapefiles. This is the full
     fidelity path and scales to 100k+ rows.
   * a pure-Python ray cast fallback against the simplified GeoJSONs
     (states.geojson, counties.geojson) plus the county to Market crosswalk the
@@ -69,6 +69,11 @@ Two assignment backends, selected automatically:
     state_fips, county, and Market. zip and city require the zcta and place
     geometries that only the shapefile path loads, so they stay null in the
     fallback.
+
+The boundary location is base_uri in geoappend.ini (a local folder or an
+s3:// URI, read through boundary_store.py), overridden by
+GEOAPPEND_BOUNDARIES_URI and by --boundaries-dir, which takes a local folder
+or an s3:// URI.
 """
 
 from __future__ import annotations
@@ -79,6 +84,7 @@ import json
 import os
 import sys
 
+import boundary_store as store
 import geolib
 
 # The geographic columns appended to every record, in order.
@@ -142,9 +148,9 @@ def _has_geopandas() -> bool:
 
 
 def _has_shapefiles(boundaries_dir: str) -> bool:
-    p = os.path.join(boundaries_dir, "cb_2024_us_county_500k",
-                     "cb_2024_us_county_500k.shp")
-    return os.path.exists(p)
+    p = store.join(boundaries_dir, "cb_2024_us_county_500k",
+                   "cb_2024_us_county_500k.shp")
+    return store.exists(p)
 
 
 # ---------------------------------------------------------------------------
@@ -233,7 +239,7 @@ def canada_status(boundaries_dir: str, use_geopandas: bool) -> str:
     missing layer); 'absent' when neither is available."""
     if use_geopandas and not geolib.missing_canada_layers(boundaries_dir):
         return "present"
-    if os.path.exists(os.path.join(boundaries_dir, geolib.CA_PROVINCES_FILE)):
+    if store.exists(store.join(boundaries_dir, geolib.CA_PROVINCES_FILE)):
         return "province-only"
     return "absent"
 
@@ -461,8 +467,7 @@ def assign_geopandas(points: list[dict], boundaries_dir: str,
 
 def _load_geojson_features(path: str) -> list[tuple[str, str, dict]]:
     """[(code, name, geometry), ...] from a simplified boundary GeoJSON."""
-    with open(path) as f:
-        doc = json.load(f)
+    doc = store.load_json(path)
     feats = []
     for feat in doc.get("features", []):
         props = feat.get("properties") or {}
@@ -477,9 +482,9 @@ def assign_pure_python(points: list[dict], boundaries_dir: str,
     supplied county to Market crosswalk. Resolves country, state, state_fips, county, and
     Market. zip and city stay null (their geometries are not in the simplified
     set). points is a list of {idx, lat, lon}."""
-    states = _load_geojson_features(os.path.join(boundaries_dir, "states.geojson"))
+    states = _load_geojson_features(store.join(boundaries_dir, "states.geojson"))
     counties = _load_geojson_features(
-        os.path.join(boundaries_dir, "counties.geojson"))
+        store.join(boundaries_dir, "counties.geojson"))
     crosswalk, subdivisions, _cw_path = geolib.load_market_data(
         boundaries_dir, market_crosswalk)
 
@@ -523,9 +528,13 @@ def assign_pure_python(points: list[dict], boundaries_dir: str,
 # ---------------------------------------------------------------------------
 
 
-def enrich(input_path: str, boundaries_dir: str, output_path: str,
+def enrich(input_path: str, boundaries_dir: str | None, output_path: str,
            force_pure_python: bool = False,
            market_crosswalk: str | None = None) -> dict:
+    """Enrich input_path into output_path. boundaries_dir is the boundary
+    location (a local directory or an s3:// URI); None means the configured
+    default (boundary_store.default_base)."""
+    boundaries_dir = store.require(store.resolve_base(boundaries_dir))
     records, field_order, fmt = read_records(input_path)
     if not records:
         raise ValueError(f"No records found in {input_path}")
@@ -628,7 +637,7 @@ def enrich(input_path: str, boundaries_dir: str, output_path: str,
         market_warning = (
             f"WARNING: no county to Market crosswalk was supplied, so "
             f"market_code and market_name are blank for the {resolved} US rows. "
-            f"Put {geolib.CROSSWALK_FILE} in {boundaries_dir} or pass "
+            f"Put {geolib.CROSSWALK_FILE} at {boundaries_dir} or pass "
             f"--market-crosswalk <path> (see docs/county-to-market-crosswalk.md).")
         print(f"  {market_warning}")
 
@@ -701,16 +710,18 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input", required=True, help="input CSV or JSON path")
-    ap.add_argument("--boundaries-dir", default="./boundaries",
-                    help="directory of boundary data built by build_boundaries.py "
-                         "(default ./boundaries)")
+    ap.add_argument("--boundaries-dir", default=None,
+                    help="boundary location, a local directory built by "
+                         "build_boundaries.py or an s3:// URI (default: "
+                         "GEOAPPEND_BOUNDARIES_URI, else base_uri in "
+                         "geoappend.ini)")
     ap.add_argument("--output", default=None,
                     help="output path (default: input name + _geo_enriched)")
     ap.add_argument("--market-crosswalk", default=None, metavar="PATH",
                     help="county to Market crosswalk CSV (columns fips, "
                          "market_code, market_name); default: "
-                         "county_market_crosswalk.csv in the boundaries "
-                         "directory. Without one, US market_code and "
+                         "county_market_crosswalk.csv at the boundary "
+                         "location. Without one, US market_code and "
                          "market_name stay blank")
     ap.add_argument("--pure-python", action="store_true",
                     help="force the pure-Python ray cast backend even if "
@@ -722,9 +733,13 @@ def main(argv=None) -> int:
         base, ext = os.path.splitext(args.input)
         output = f"{base}_geo_enriched{ext}"
 
-    if args.market_crosswalk and not os.path.isfile(args.market_crosswalk):
+    if args.market_crosswalk and not store.isfile(args.market_crosswalk):
         ap.error(f"--market-crosswalk file not found: {args.market_crosswalk}")
-    summary = enrich(args.input, args.boundaries_dir, output,
+    try:
+        boundaries = store.require(store.resolve_base(args.boundaries_dir))
+    except (ValueError, FileNotFoundError) as err:
+        ap.error(str(err))
+    summary = enrich(args.input, boundaries, output,
                      force_pure_python=args.pure_python,
                      market_crosswalk=args.market_crosswalk)
     print_summary(summary)

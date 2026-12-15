@@ -45,6 +45,13 @@ def _write_geojson(path, feats):
         json.dump(doc, f)
 
 
+def _tempdir(test: unittest.TestCase) -> str:
+    """A fresh temporary directory removed when the test ends, pass or fail."""
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    return tmp.name
+
+
 def build_fixture(d: str) -> None:
     """Two states: ZZ (FIPS 90) covers lon[-10,0]xlat[0,10], YY (FIPS 91)
     covers lon[0,10]xlat[0,10]. One county each, with a Market crosswalk."""
@@ -147,7 +154,7 @@ class ColumnDetectionTest(unittest.TestCase):
 
 class AssignmentTest(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = _tempdir(self)
         build_fixture(self.dir)
 
     def test_full_geo_assignment_pure_python(self):
@@ -177,11 +184,11 @@ class UserSuppliedCrosswalkTest(unittest.TestCase):
     """The US Market crosswalk is optional and supplied by the user."""
 
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = _tempdir(self)
         build_fixture(self.dir)
         self.cw = os.path.join(self.dir, "county_market_crosswalk.csv")
         # a second crosswalk kept outside the boundaries directory
-        self.other_dir = tempfile.mkdtemp()
+        self.other_dir = _tempdir(self)
         self.other = os.path.join(self.other_dir, "mine.csv")
         with open(self.other, "w", newline="") as f:
             w = csv.writer(f)
@@ -259,7 +266,7 @@ class UserSuppliedCrosswalkTest(unittest.TestCase):
 
 class RoundTripTest(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = _tempdir(self)
         build_fixture(self.dir)
 
     def _csv_input(self):
@@ -332,7 +339,7 @@ class RoundTripTest(unittest.TestCase):
 
 class MissingCoordTest(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = _tempdir(self)
         build_fixture(self.dir)
 
     def test_missing_lat_lon_does_not_crash(self):
@@ -356,7 +363,7 @@ class GeopandasAssignmentTest(unittest.TestCase):
     shaped layers via build_gp_fixture."""
 
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = _tempdir(self)
         build_fixture(self.dir)
         build_gp_fixture(self.dir)
 
@@ -402,7 +409,7 @@ class BackendAgreementTest(unittest.TestCase):
     excluded), on the same fixture, for interior (non-boundary) points."""
 
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = _tempdir(self)
         build_fixture(self.dir)
         build_gp_fixture(self.dir)
 
@@ -441,7 +448,7 @@ class BoundaryTieBreakTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = _tempdir(self)
         build_fixture(self.dir)
         build_gp_fixture(self.dir)
 
@@ -460,7 +467,7 @@ class BoundaryTieBreakTest(unittest.TestCase):
         # OPPOSITE row order (91001 before 90001). If the tie-break depended
         # on sjoin's plan/row order rather than the documented GEOID rule,
         # this would flip the winner. It must not.
-        swapped_dir = tempfile.mkdtemp()
+        swapped_dir = _tempdir(self)
         build_fixture(swapped_dir)
         build_gp_fixture(swapped_dir, swap_county_order=True)
         pts = [{"idx": 0, "lat": 5.0, "lon": 0.0}]
@@ -475,7 +482,7 @@ class CrossProcessDeterminismPurePythonTest(unittest.TestCase):
     SHA-256 digest is a genuine failure, not a soft finding."""
 
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = _tempdir(self)
         build_fixture(self.dir)
 
     def test_cross_process_digest_pure_python(self):
@@ -510,7 +517,7 @@ class CrossProcessDeterminismGeopandasTest(unittest.TestCase):
     BoundaryTieBreakTest."""
 
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = _tempdir(self)
         build_fixture(self.dir)
         build_gp_fixture(self.dir)
 

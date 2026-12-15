@@ -13,8 +13,9 @@ ships with the repository.
 
 Either of these, and the explicit path wins when both are given:
 
-- Put a file named `county_market_crosswalk.csv` in the boundaries directory
-  (`./boundaries`, or `GEOAPPEND_BOUNDARIES_DIR`).
+- Put a file named `county_market_crosswalk.csv` at the boundary location
+  (`base_uri` in `geoappend.ini`, `./boundaries` by default, or
+  `GEOAPPEND_BOUNDARIES_URI`, or `--boundaries-dir`).
 - Pass `--market-crosswalk <path>` to `geo_enricher.py` (or
   `--market-crosswalk <path>` to `build_boundaries.py`, which uses it to dissolve
   the county layer into a Market polygon layer).
@@ -51,7 +52,7 @@ invented and describe no real Market. Try it with:
 Some county equivalents span more than one Market, for example the Connecticut
 planning regions that replaced the historic counties in 2022. To handle such a
 county, add a GeoJSON file named `county_market_subdivisions.geojson` beside the
-crosswalk (in the boundaries directory, or in the same directory as the file you
+crosswalk (at the boundary location, or in the same directory as the file you
 pass with `--market-crosswalk`). It holds one feature per town, with the
 properties `county_code` (the five digit county FIPS), `code` (the town
 identifier), `name`, `market_code` and `market_name`. A county that is in this file
